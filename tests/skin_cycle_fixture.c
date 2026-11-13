@@ -194,16 +194,15 @@ static void check(int requested, int expected) {
   assert(route && sprite_matches(sprite, route));
   assert(textured == applied);
 }
-int main(int argc, char **argv) {
-  assert(argc == 3);
-  official = atoi(argv[1]);
-  dd_config.hide_vanilla_skins = atoi(argv[2]);
+static int setup_skin_cycle(int with_official, int hide) {
+  official = with_official;
+  dd_config.hide_vanilla_skins = hide;
   runtime_enabled = preserve_palette_sources = 1;
   total = 3 + (unsigned)official;
   for (unsigned i = 0; i < total; ++i)
     snprintf(paths[i], sizeof(paths[i]), "heroes/alpha/alpha_%c/",
              official && !i ? 'Z' : 'A' + (int)i - official);
-  void *table[8] = {0};
+  static void *table[8];
   table[DD_CLASS_VTABLE_OFFSET / sizeof(void *)] = (void *)fixture_class;
   put_pointer(actor, 0, table);
   put_pointer(root, 0x200, manager_pointer);
@@ -222,7 +221,7 @@ int main(int argc, char **argv) {
   native_symbols.values[DD_SET_TIME] = (uintptr_t)set_time;
   native_symbols.values[DD_DISCARD_SPRITE] = (uintptr_t)destroy_sprite;
 #ifndef _WIN32
-  unsigned step = 42;
+  static unsigned step = 42;
   native_symbols.values[DD_STEP_ID] = (uintptr_t)&step;
   native_symbols.values[DD_ADD_STEP] = (uintptr_t)add_step;
   native_symbols.values[DD_SET_SPRITE] = (uintptr_t)replace_sprite;
@@ -248,6 +247,11 @@ int main(int argc, char **argv) {
   set_animation = play;
   int first = official && dd_config.hide_vanilla_skins ? 1 : 0;
   memcpy(actor + 0xb68, &first, sizeof(first));
+  return first;
+}
+int main(int argc, char **argv) {
+  assert(argc == 3);
+  int first = setup_skin_cycle(atoi(argv[1]), atoi(argv[2]));
   const Route *initial = find_route(actor, first);
   assert(initial);
   put_pointer(actor, DD_ACTOR_SPRITE_OFFSET, new_actor_sprite(NULL, 0, actor));

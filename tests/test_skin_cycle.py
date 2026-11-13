@@ -69,6 +69,31 @@ class SkinCycleTest(unittest.TestCase):
                     with self.subTest(windows=windows, official=official, hide=hide):
                         self.run_fixture(command, root, (official, hide), "SKIN_CYCLE_OK")
 
+    def run_skin_skip(self, windows):
+        for failure in (0, 1, 2):
+            with tempfile.TemporaryDirectory(prefix="dd-skin-skip-") as directory:
+                root = Path(directory)
+                for origin, suffix in [("", "Z")] + [("mods/one", c) for c in "ABC"]:
+                    anim = root / origin / f"heroes/alpha/alpha_{suffix}/anim"
+                    anim.mkdir(parents=True)
+                    (anim / "idle.png").write_bytes(b"own synthetic texture")
+                    (anim / "alpha.sprite.idle.skel").write_bytes(b"own synthetic skeleton")
+                    (anim / "alpha.sprite.idle.atlas").write_text("idle.png\nsize: 8,8\n")
+                command = self.compile_fixture(root, windows, "skin_skip_fixture.c")
+                for loaded in (0, 1) if not failure else (1,):
+                    if not failure:
+                        (
+                            root / "mods/one/heroes/alpha/alpha_B/anim/alpha.sprite.idle.atlas"
+                        ).unlink(missing_ok=True)
+                    with self.subTest(windows=windows, loaded=loaded, failure=failure):
+                        self.run_fixture(command, root, (loaded, failure), "SKIN_SKIP_OK")
+
+    def test_linux_cycle_skips_unusable_skin(self):
+        self.run_skin_skip(False)
+
+    def test_windows_cycle_skips_unusable_skin(self):
+        self.run_skin_skip(True)
+
     def run_native_fallback(self, windows):
         with tempfile.TemporaryDirectory(prefix="dd-native-fallback-") as directory:
             root = Path(directory)

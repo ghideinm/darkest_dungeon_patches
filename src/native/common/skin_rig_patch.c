@@ -809,6 +809,56 @@ static int runtime_actor(void *actor) {
   const char *skin = colour_path(klass, 0);
   return skin && !strncmp(skin, "heroes/", 7);
 }
+typedef struct {
+  void *actor;
+  unsigned count, remaining;
+  int colour, first, direction;
+} SkinCycle;
+static SkinCycle begin_skin_cycle(void *actor, int requested) {
+  SkinCycle cycle = {.actor = actor, .direction = 1};
+  unsigned count = colour_count(actor_class(actor));
+  int current = int_at(actor, 0xb68);
+  if (runtime_enabled && runtime_actor(actor) && requested >= 0 && count &&
+      count <= INT_MAX) {
+    int normalized = requested % (int)count;
+    if (current >= 0 && (unsigned)current < count &&
+        normalized == (current ? current - 1 : (int)count - 1))
+      cycle.direction = -1;
+    cycle.count = cycle.remaining = count;
+  }
+  cycle.colour = cycle.first = skin_colour(actor, requested);
+  return cycle;
+}
+/* A failed candidate must not trap the next button click on the same index.
+ * Skip whole skin entries, never borrow a broken entry's rig from another Mod.
+ * Keep the direction and official-skin mask, and inspect at most one lap.
+ */
+static int skip_skin(SkinCycle *cycle, const char *reason) {
+  if (!cycle->remaining)
+    return 0;
+  dprintf(2, "DD_RIG_SKIN_SKIPPED actor=%p colour=%d reason=%s\n", cycle->actor,
+          cycle->colour, reason);
+  if (--cycle->remaining) {
+    int next =
+        cycle->direction < 0
+            ? (cycle->colour ? cycle->colour - 1 : (int)cycle->count - 1)
+            : ((unsigned)cycle->colour + 1 == cycle->count ? 0
+                                                           : cycle->colour + 1);
+    const SkinCatalog *catalog = dd_config.hide_vanilla_skins
+                                     ? source_catalog(actor_class(cycle->actor))
+                                     : NULL;
+    char game_root[4096];
+    if (catalog && getcwd(game_root, sizeof(game_root)))
+      next = visible_catalog_colour(catalog, next, cycle->colour, game_root);
+    if (next != cycle->first) {
+      cycle->colour = next;
+      return 1;
+    }
+  }
+  dprintf(2, "DD_RIG_SKIN_NO_USABLE_TARGET actor=%p first=%d\n", cycle->actor,
+          cycle->first);
+  return 0;
+}
 static int append_palette_files(NativeFileMatch *files, const char *origin,
                                 const char *palette) {
   char directory[1024];
@@ -1826,68 +1876,85 @@ static void change_colour(void *actor, int colour) {
     apply_colour(actor, colour, NULL);
     return;
   }
-  colour = skin_colour(actor, colour);
-  const Route *route = find_route(actor, colour);
-  void *old = pointer_at(actor, DD_ACTOR_SPRITE_OFFSET);
-  if (late && !route) {
-    apply_colour(actor, colour, NULL);
-    return;
-  }
-  if (!route && runtime_enabled && runtime_actor(actor))
-    return;
-  if (!route || !old || sprite_matches(old, route)) {
-    if (late && route)
-      remember_actor_sprite(actor, old);
-    apply_colour(actor, colour, route);
-    return;
-  }
-  char name[256];
-  snprintf(name, sizeof(name), "%s", animation_name(old));
-  int stable = !strcmp(name, "idle") || !strcmp(name, "walk") ||
-               !strcmp(name, "combat") || !name[0];
-  int callbacks_empty = pointer_at(old, 0x38) == pointer_at(old, 0x40);
-  if (!stable || !callbacks_empty) {
-    dprintf(2, "DD_RIG_SKIN_REFUSED_BUSY actor=%p anim=%s callbacks_empty=%d\n",
-            actor, name, callbacks_empty);
-    return; /* keep both old skin and old rig; do not mix incompatible data */
-  }
-  float (*get_time)(void *) = (void *)(native_address(DD_GET_TIME));
-  float time = name[0] ? get_time(old) : 0;
-  void *sprite = make_sprite(actor_class(actor), route);
-  if (!sprite)
-    return;
-  bool (*has_animation)(void *, const char *) =
-      (void *)(native_address(DD_HAS_ANIMATION));
-  if (!has_animation(sprite, name[0] ? name : "idle")) {
-    if (name[0] && strcmp(name, "idle") && has_animation(sprite, "idle")) {
-      dprintf(2, "DD_RIG_SKIN_ANIMATION_FALLBACK actor=%p from=%s to=idle\n",
-              actor, name);
-      memcpy(name, "idle", sizeof("idle"));
-      time = 0;
-    } else {
-      discard_sprite(sprite);
-      dprintf(2, "DD_RIG_SKIN_REFUSED_ANIMATION actor=%p animation=%s\n", actor,
-              name);
+  SkinCycle cycle = begin_skin_cycle(actor, colour);
+  for (;;) {
+    colour = cycle.colour;
+    const Route *route = find_route(actor, colour);
+    if (!route && cycle.remaining) {
+      if (skip_skin(&cycle, "route_unavailable"))
+        continue;
       return;
     }
+    void *old = pointer_at(actor, DD_ACTOR_SPRITE_OFFSET);
+    if (late && !route) {
+      apply_colour(actor, colour, NULL);
+      return;
+    }
+    if (!route && runtime_enabled && runtime_actor(actor))
+      return;
+    if (!route || !old || sprite_matches(old, route)) {
+      if (late && route)
+        remember_actor_sprite(actor, old);
+      apply_colour(actor, colour, route);
+      return;
+    }
+    char name[256];
+    snprintf(name, sizeof(name), "%s", animation_name(old));
+    int stable = !strcmp(name, "idle") || !strcmp(name, "walk") ||
+                 !strcmp(name, "combat") || !name[0];
+    int callbacks_empty = pointer_at(old, 0x38) == pointer_at(old, 0x40);
+    if (!stable || !callbacks_empty) {
+      dprintf(2,
+              "DD_RIG_SKIN_REFUSED_BUSY actor=%p anim=%s callbacks_empty=%d\n",
+              actor, name, callbacks_empty);
+      return; /* keep both old skin and old rig; do not mix incompatible data */
+    }
+    float (*get_time)(void *) = (void *)(native_address(DD_GET_TIME));
+    float time = name[0] ? get_time(old) : 0;
+    void *sprite = make_sprite(actor_class(actor), route);
+    if (!sprite) {
+      if (skip_skin(&cycle, "sprite_load"))
+        continue;
+      return;
+    }
+    bool (*has_animation)(void *, const char *) =
+        (void *)(native_address(DD_HAS_ANIMATION));
+    if (!has_animation(sprite, name[0] ? name : "idle")) {
+      if (name[0] && strcmp(name, "idle") && has_animation(sprite, "idle")) {
+        dprintf(2, "DD_RIG_SKIN_ANIMATION_FALLBACK actor=%p from=%s to=idle\n",
+                actor, name);
+        memcpy(name, "idle", sizeof("idle"));
+        time = 0;
+      } else {
+        discard_sprite(sprite);
+        dprintf(2, "DD_RIG_SKIN_REFUSED_ANIMATION actor=%p animation=%s\n",
+                actor, name);
+        if (skip_skin(&cycle, "animation_unavailable"))
+          continue;
+        return;
+      }
+    }
+    void (*set_sprite)(void *, void *) =
+        (void *)(native_address(DD_SET_SPRITE));
+    set_sprite(actor, sprite);
+    remember_actor_sprite(actor, sprite);
+    /* Exactly the same captured-Hero step callback constructed by
+     * Hero::LoadAssetsInternal. */
+    uint64_t callback[4] __attribute__((aligned(16))) = {
+        (uintptr_t)actor, 0, native_address(DD_CALLBACK_MANAGER),
+        native_address(DD_CALLBACK_INVOKER)};
+    void (*add_step)(void *, unsigned, void *) =
+        (void *)(native_address(DD_ADD_STEP));
+    add_step(sprite, *(unsigned *)(native_address(DD_STEP_ID)), callback);
+    apply_colour(actor, colour, route);
+    start_animation(sprite, name, time);
+    discard_sprite(old);
+    dprintf(
+        2,
+        "DD_RIG_ACTOR_SWAP actor=%p old=%p new=%p skin=%s group=%s anim=%s\n",
+        actor, old, sprite, route->skin, route->group, name);
+    return;
   }
-  void (*set_sprite)(void *, void *) = (void *)(native_address(DD_SET_SPRITE));
-  set_sprite(actor, sprite);
-  remember_actor_sprite(actor, sprite);
-  /* Exactly the same captured-Hero step callback constructed by
-   * Hero::LoadAssetsInternal. */
-  uint64_t callback[4] __attribute__((aligned(16))) = {
-      (uintptr_t)actor, 0, native_address(DD_CALLBACK_MANAGER),
-      native_address(DD_CALLBACK_INVOKER)};
-  void (*add_step)(void *, unsigned, void *) =
-      (void *)(native_address(DD_ADD_STEP));
-  add_step(sprite, *(unsigned *)(native_address(DD_STEP_ID)), callback);
-  apply_colour(actor, colour, route);
-  start_animation(sprite, name, time);
-  discard_sprite(old);
-  dprintf(2,
-          "DD_RIG_ACTOR_SWAP actor=%p old=%p new=%p skin=%s group=%s anim=%s\n",
-          actor, old, sprite, route->skin, route->group, name);
 }
 static void **preview_sprite_slot(void *actor) {
   void *(*assets)(void) = (void *)(native_address(DD_ASSETS));

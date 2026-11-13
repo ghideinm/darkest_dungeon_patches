@@ -151,63 +151,78 @@ static void change_colour(void *actor, int colour) {
     apply_colour(actor, colour, NULL);
     return;
   }
-  colour = skin_colour(actor, colour);
-  const Route *route = find_route(actor, colour);
-  void *old = pointer_at(actor, DD_ACTOR_SPRITE_OFFSET);
-  if (late && !route) {
-    apply_colour(actor, colour, NULL);
-    return;
-  }
-  if (!route && runtime_actor(actor))
-    return;
-  if (!route || !old || sprite_matches(old, route)) {
-    if (late && route)
-      remember_actor_sprite(actor, old);
-    apply_colour(actor, colour, route);
-    return;
-  }
-  char name[256];
-  snprintf(name, sizeof(name), "%s", animation_name(old));
-  int stable = !strcmp(name, "idle") || !strcmp(name, "walk") ||
-               !strcmp(name, "combat") || !*name;
-  if (!stable || pointer_at(old, 0x38) != pointer_at(old, 0x40)) {
-    dprintf(2, "DD_RIG_SKIN_REFUSED_BUSY actor=%p animation=%s\n", actor, name);
-    return;
-  }
-  float time = *name ? windows_animation_time(old) : 0;
-  void *sprite = make_sprite(actor_class(actor), route);
-  if (!sprite)
-    return;
-  if (!windows_has_animation(sprite, *name ? name : "idle")) {
-    if (*name && strcmp(name, "idle") &&
-        windows_has_animation(sprite, "idle")) {
-      dprintf(2, "DD_RIG_SKIN_ANIMATION_FALLBACK actor=%p from=%s to=idle\n",
-              actor, name);
-      memcpy(name, "idle", sizeof("idle"));
-      time = 0;
-    } else {
-      discard_sprite(sprite);
-      dprintf(2, "DD_RIG_SKIN_REFUSED_ANIMATION actor=%p animation=%s\n", actor,
+  SkinCycle cycle = begin_skin_cycle(actor, colour);
+  for (;;) {
+    colour = cycle.colour;
+    const Route *route = find_route(actor, colour);
+    if (!route && cycle.remaining) {
+      if (skip_skin(&cycle, "route_unavailable"))
+        continue;
+      return;
+    }
+    void *old = pointer_at(actor, DD_ACTOR_SPRITE_OFFSET);
+    if (late && !route) {
+      apply_colour(actor, colour, NULL);
+      return;
+    }
+    if (!route && runtime_actor(actor))
+      return;
+    if (!route || !old || sprite_matches(old, route)) {
+      if (late && route)
+        remember_actor_sprite(actor, old);
+      apply_colour(actor, colour, route);
+      return;
+    }
+    char name[256];
+    snprintf(name, sizeof(name), "%s", animation_name(old));
+    int stable = !strcmp(name, "idle") || !strcmp(name, "walk") ||
+                 !strcmp(name, "combat") || !*name;
+    if (!stable || pointer_at(old, 0x38) != pointer_at(old, 0x40)) {
+      dprintf(2, "DD_RIG_SKIN_REFUSED_BUSY actor=%p animation=%s\n", actor,
               name);
       return;
     }
+    float time = *name ? windows_animation_time(old) : 0;
+    void *sprite = make_sprite(actor_class(actor), route);
+    if (!sprite) {
+      if (skip_skin(&cycle, "sprite_load"))
+        continue;
+      return;
+    }
+    if (!windows_has_animation(sprite, *name ? name : "idle")) {
+      if (*name && strcmp(name, "idle") &&
+          windows_has_animation(sprite, "idle")) {
+        dprintf(2, "DD_RIG_SKIN_ANIMATION_FALLBACK actor=%p from=%s to=idle\n",
+                actor, name);
+        memcpy(name, "idle", sizeof("idle"));
+        time = 0;
+      } else {
+        discard_sprite(sprite);
+        dprintf(2, "DD_RIG_SKIN_REFUSED_ANIMATION actor=%p animation=%s\n",
+                actor, name);
+        if (skip_skin(&cycle, "animation_unavailable"))
+          continue;
+        return;
+      }
+    }
+    /* MSVC's two event hash containers own heap sentinels, with no embedded
+     * self pointers. Transfer their ownership as a pair, including dirty state,
+     * so the native captured-Hero step callback survives without fabricating a
+     * std::function using another compiler's C++ ABI. New empty containers go
+     * to the old sprite and are reclaimed through native deferred deletion. */
+    unsigned char callbacks[0x88];
+    memcpy(callbacks, (char *)old + 0x50, sizeof(callbacks));
+    memcpy((char *)old + 0x50, (char *)sprite + 0x50, sizeof(callbacks));
+    memcpy((char *)sprite + 0x50, callbacks, sizeof(callbacks));
+    memcpy((char *)actor + DD_ACTOR_SPRITE_OFFSET, &sprite, sizeof(sprite));
+    remember_actor_sprite(actor, sprite);
+    apply_colour(actor, colour, route);
+    start_animation(sprite, name, time);
+    discard_sprite(old);
+    dprintf(2, "DD_RIG_ACTOR_SWAP actor=%p skin=%s source=%s\n", actor,
+            route->skin, route->origin);
+    return;
   }
-  /* MSVC's two event hash containers own heap sentinels, with no embedded
-   * self pointers. Transfer their ownership as a pair, including dirty state,
-   * so the native captured-Hero step callback survives without fabricating a
-   * std::function using another compiler's C++ ABI. New empty containers go to
-   * the old sprite and are reclaimed through native deferred deletion. */
-  unsigned char callbacks[0x88];
-  memcpy(callbacks, (char *)old + 0x50, sizeof(callbacks));
-  memcpy((char *)old + 0x50, (char *)sprite + 0x50, sizeof(callbacks));
-  memcpy((char *)sprite + 0x50, callbacks, sizeof(callbacks));
-  memcpy((char *)actor + DD_ACTOR_SPRITE_OFFSET, &sprite, sizeof(sprite));
-  remember_actor_sprite(actor, sprite);
-  apply_colour(actor, colour, route);
-  start_animation(sprite, name, time);
-  discard_sprite(old);
-  dprintf(2, "DD_RIG_ACTOR_SWAP actor=%p skin=%s source=%s\n", actor,
-          route->skin, route->origin);
 }
 static void **preview_sprite_slot(void *actor) {
   void *head = *(void **)(native_address(DD_PREVIEW_ROOT));
