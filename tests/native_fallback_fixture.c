@@ -14,7 +14,7 @@ static void *fixture_calloc(size_t count, size_t size) {
                                                         : calloc(count, size);
 }
 
-static int failure;
+static int failure, refuse_preview_idle, native_colour;
 static unsigned native_created, previews, native_textures;
 static Handles native_handles;
 static unsigned char preview_node[0x80], preview_campaign[0xf00];
@@ -40,18 +40,25 @@ static void *checked_create(const Handles *handles, int flag) {
     ++restored_previews;
   } else if (failure == 3)
     return NULL;
-  return create(handles, flag);
+  FixtureSprite *sprite = create(handles, flag);
+  if (refuse_preview_idle)
+    strcpy(sprite->animation, "dead");
+  return sprite;
+}
+static void checked_play(void *sprite, const char *name, int loop, int force) {
+  if (!refuse_preview_idle)
+    play(sprite, name, loop, force);
 }
 static void checked_textures(void *view, const char *directory) {
   if (override_route) {
     textures(view, directory);
     return;
   }
-  assert(!strcmp(directory, paths[0]));
+  assert(!strcmp(directory, paths[native_colour]));
   ++native_textures;
 }
 static void checked_colour(void *target, int index) {
-  assert(!override_route && index == 0);
+  assert(!override_route && index == native_colour);
   override_textures(pointer_at(target, DD_ACTOR_SPRITE_OFFSET), paths[index]);
   memcpy((char *)target + 0xb68, &index, sizeof(index));
   ++applied;
@@ -81,7 +88,8 @@ static void late_colour(void *target, int colour) {
   if (pointer_at(target, DD_ACTOR_SPRITE_OFFSET))
     apply(target, colour);
   else {
-    /* Native town heroes change the index without loading their actor sprite. */
+    /* Native town heroes change the index without loading their actor sprite.
+     */
     memcpy((char *)target + 0xb68, &colour, sizeof(colour));
     ++applied;
   }
@@ -113,7 +121,8 @@ static void check_late_actor(int mode) {
     assert(actor_sprite_slot(actor, 0)->pending);
     assert(pointer_at(actor, DD_ACTOR_SPRITE_OFFSET) == sprite);
     put_pointer(sprite, 0x38, NULL);
-    failure = 2; /* A failed adoption retains its native sprite and can retry. */
+    failure =
+        2; /* A failed adoption retains its native sprite and can retry. */
     change_colour(actor, 0);
     assert(native_actor_sprite(actor) && applied == before);
     assert(pointer_at(actor, DD_ACTOR_SPRITE_OFFSET) == sprite);
@@ -145,6 +154,32 @@ static void check_late_actor(int mode) {
     assert(sprite_matches(pointer_at(actor, DD_ACTOR_SPRITE_OFFSET),
                           find_route(actor, 2)));
   }
+  free(pointer_at(actor, DD_ACTOR_SPRITE_OFFSET));
+  free(pointer_at(preview_node, 0x60));
+}
+static void check_preview_idle(void) {
+  int first = 1;
+  memcpy(actor + 0xb68, &first, sizeof(first));
+  void *sprite = new_actor_sprite(&native_handles, 7, actor);
+  put_pointer(actor, DD_ACTOR_SPRITE_OFFSET, sprite);
+  void *preview = make_sprite(klass, find_route(actor, first));
+  assert(preview);
+  put_pointer(preview_node, 0x60, preview);
+  strcpy(((FixtureSprite *)preview)->animation, "dead");
+  change_preview(klass, actor);
+  assert(!strcmp(animation_name(preview), "idle"));
+  change_colour(actor, 2);
+  assert(int_at(actor, 0xb68) == 2);
+  unsigned before = previews, discarded = deleted;
+  refuse_preview_idle = 1;
+  change_preview(klass, actor);
+  assert(pointer_at(preview_node, 0x60) == preview);
+  assert(!strcmp(animation_name(preview), "idle"));
+  assert(previews == before && deleted == discarded + 1);
+  refuse_preview_idle = 0;
+  change_preview(klass, actor);
+  assert(previews == before + 1 && deleted == discarded + 2);
+  assert(!strcmp(animation_name(pointer_at(preview_node, 0x60)), "idle"));
   free(pointer_at(actor, DD_ACTOR_SPRITE_OFFSET));
   free(pointer_at(preview_node, 0x60));
 }
@@ -202,7 +237,7 @@ int main(int argc, char **argv) {
   get_resource = checked_get;
   original_colour = checked_colour;
   original_override = checked_textures;
-  set_animation = play;
+  set_animation = checked_play;
   int first = official && dd_config.hide_vanilla_skins ? 1 : 0;
   memcpy(actor + 0xb68, &first, sizeof(first));
 
@@ -234,9 +269,16 @@ int main(int argc, char **argv) {
   put_pointer(other, DD_ACTOR_SPRITE_OFFSET, custom);
   assert(custom && !native_actor_sprite(other));
   change_preview(klass, other); /* The shared cache now holds a custom rig. */
-  assert(sprite_matches(pointer_at(preview_node, 0x60), find_route(other, 0)));
+  void *custom_preview = pointer_at(preview_node, 0x60);
+  assert(sprite_matches(custom_preview, find_route(other, 0)));
+  unsigned before = previews, discarded = deleted;
+  refuse_preview_idle = 1;
+  change_preview(klass, actor);
+  assert(pointer_at(preview_node, 0x60) == custom_preview);
+  assert(previews == before && deleted == discarded + 1);
+  refuse_preview_idle = 0;
   check_native();
-  assert(restored_previews == 1);
+  assert(restored_previews == 2);
   free(custom);
   free(sprite);
   /* Rebuilding at the same actor address must replace the old fallback state.
@@ -251,13 +293,35 @@ int main(int argc, char **argv) {
   assert(sprite && native_created == 2 && native_actor_sprite(actor));
   check_native();
   assert(native_textures == 6);
-  free(sprite);
+  /* After native initialization, an explicit skin change can recover. */
+  native_colour = 2;
+  change_colour(actor, native_colour);
+  assert(native_actor_sprite(actor) && int_at(actor, 0xb68) == native_colour);
+  assert(pointer_at(actor, DD_ACTOR_SPRITE_OFFSET) == sprite);
+  assert(native_textures == 7);
+  failure = 0;
+  original_colour = late_colour;
+  original_override = textures;
+  original_preview = late_preview;
+  before = applied;
+  put_pointer(sprite, 0x38, manager_pointer);
+  change_colour(actor, 3);
+  assert(native_actor_sprite(actor) && applied == before);
+  assert(pointer_at(actor, DD_ACTOR_SPRITE_OFFSET) == sprite);
+  put_pointer(sprite, 0x38, NULL);
+  change_colour(actor, 3);
+  assert(!native_actor_sprite(actor) && int_at(actor, 0xb68) == 3);
+  assert(sprite_matches(pointer_at(actor, DD_ACTOR_SPRITE_OFFSET),
+                        find_route(actor, 3)));
+  change_preview(klass, actor);
+  free(pointer_at(actor, DD_ACTOR_SPRITE_OFFSET));
   free(pointer_at(preview_node, 0x60));
   clear_routes();
   clear_catalogs();
   check_late_actor(0);
   check_late_actor(1);
   check_late_actor(2);
+  check_preview_idle();
   clear_routes();
   clear_catalogs();
   puts("NATIVE_FALLBACK_OK");

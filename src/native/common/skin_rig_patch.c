@@ -74,14 +74,13 @@ static void *grow_array(void *data, size_t *capacity, size_t count,
     *capacity = next;
   return grown;
 }
-/* Explicit constructor fallbacks stay native across every later hook. Actors
- * created before a delayed load may be adopted separately, once a safe swap is
- * possible. A tracking allocation failure disables adoption of unknown actors:
- * they might instead be constructor fallbacks that could not be recorded.
+/* Constructor fallbacks are initialized by the original colour hook before an
+ * explicit colour change can recover them. A tracking allocation failure
+ * disables adoption of unknown actors: they might be unrecorded fallbacks.
  */
 typedef struct ActorSprite {
   void *actor, *sprite;
-  int routed, pending;
+  int routed, pending, fallback_initialized;
   struct ActorSprite *next;
 } ActorSprite;
 static ActorSprite *actor_sprites;
@@ -562,7 +561,6 @@ typedef struct {
 static SkinCatalog **catalogs;
 static size_t catalog_count, catalog_capacity;
 #ifdef DD_RIG_RUNTIME_TEST
-static void change_colour(void *, int);
 static void clear_catalogs(void) {
   for (size_t i = 0; i < catalog_count; ++i) {
     free(catalogs[i]->entries);
@@ -1468,6 +1466,7 @@ static void *construct_actor_sprite(const Handles *original, int flag,
   if (entry) {
     entry->routed = 0;
     entry->pending = 0;
+    entry->fallback_initialized = 0;
     entry->sprite = NULL;
   }
   *route = entry ? find_route(actor, int_at(actor, 0xb68)) : NULL;
@@ -1634,6 +1633,20 @@ static void apply_colour(void *actor, int colour, const Route *route) {
   if (route)
     sync_portraits(actor);
 }
+static int retry_native_actor(void *actor, int requested) {
+  const ActorSprite *entry = actor_sprite_slot(actor, 0);
+  return entry && entry->fallback_initialized && !entry->routed &&
+         entry->sprite &&
+         entry->sprite == pointer_at(actor, DD_ACTOR_SPRITE_OFFSET) &&
+         requested >= 0 && requested != int_at(actor, 0xb68);
+}
+static void apply_native_colour(void *actor, int colour) {
+  apply_colour(actor, colour, NULL);
+  ActorSprite *entry = actor_sprite_slot(actor, 0);
+  if (entry && !entry->routed && !entry->pending && entry->sprite &&
+      entry->sprite == pointer_at(actor, DD_ACTOR_SPRITE_OFFSET))
+    entry->fallback_initialized = 1;
+}
 static void apply_preview(void *panel, void *actor, const Route *route) {
   if (route)
     sync_portraits(actor);
@@ -1643,6 +1656,16 @@ static void apply_preview(void *panel, void *actor, const Route *route) {
   override_route = previous;
 }
 static void discard_sprite(void *sprite);
+static const char *animation_name(void *sprite);
+static void start_animation(void *sprite, const char *name, float time);
+static int prepare_preview_idle(void *sprite) {
+  start_animation(sprite, "idle", 0);
+  if (!strcmp(animation_name(sprite), "idle"))
+    return 1;
+  dprintf(2, "DD_RIG_PREVIEW_REFUSED sprite=%p reason=idle_unavailable\n",
+          sprite);
+  return 0;
+}
 /* The class preview cache is shared between actors. If it last held a custom
  * sprite, restore the class's native handles before previewing a native actor.
  */
@@ -1654,12 +1677,16 @@ static int restore_native_preview(void **slot, void *klass) {
   void *sprite = native_new(handles, 0);
   if (!sprite)
     return 0;
+  if (!prepare_preview_idle(sprite)) {
+    discard_sprite(sprite);
+    return 0;
+  }
   void *old = *slot;
   *slot = sprite;
   entry->routed = 0;
   entry->sprite = sprite;
   discard_sprite(old);
-  return 2;
+  return 1;
 }
 static int remember_custom_preview(void **slot, void *sprite) {
   ActorSprite *entry = actor_sprite_slot(slot, 1);
@@ -1668,6 +1695,45 @@ static int remember_custom_preview(void **slot, void *sprite) {
   entry->routed = 1;
   entry->sprite = sprite;
   return 1;
+}
+static void change_colour(void *, int);
+static void change_preview(void *panel, void *actor) {
+  if (late_actor_sprite(actor))
+    change_colour(actor, int_at(actor, 0xb68));
+  int native = native_actor_sprite(actor);
+  const Route *route = native ? NULL : find_route(actor, int_at(actor, 0xb68));
+  if (!native && !route && runtime_enabled && runtime_actor(actor))
+    return;
+  if (!native && !route) {
+    apply_preview(panel, actor, NULL);
+    return;
+  }
+  void **slot = preview_sprite_slot(actor);
+  if (native && slot && !restore_native_preview(slot, actor_class(actor)))
+    return;
+  if (route && slot && *slot) {
+    if (!sprite_matches(*slot, route)) {
+      void *sprite = make_sprite(actor_class(actor), route);
+      if (!sprite)
+        return;
+      if (!prepare_preview_idle(sprite) ||
+          !remember_custom_preview(slot, sprite)) {
+        discard_sprite(sprite);
+        return;
+      }
+      void *old = *slot;
+      *slot = sprite;
+      discard_sprite(old);
+      dprintf(2, "DD_RIG_PREVIEW_SWAP actor=%p skin=%s source=%s\n", actor,
+              route->skin, route->origin);
+    } else {
+      const char *name = animation_name(*slot);
+      if ((!*name || !strcmp(name, "dead") || !strcmp(name, "death")) &&
+          !prepare_preview_idle(*slot))
+        return;
+    }
+  }
+  apply_preview(panel, actor, route);
 }
 #ifdef DD_RIG_RUNTIME_TEST
 /* Offline adapter: exercise discovery and native ownership calls with fake
@@ -1797,7 +1863,8 @@ static const char *animation_name(void *sprite) {
   if (!sprite || !pointer_at(sprite, 0))
     return "";
   const char *(*name)(void *) = (void *)(native_address(DD_ANIMATION_NAME));
-  return name(sprite);
+  const char *current = name(sprite);
+  return current ? current : "";
 }
 static void start_animation(void *sprite, const char *name, float time) {
   set_animation(sprite, name && *name ? name : "idle", 1, 1);
@@ -1870,30 +1937,31 @@ static void *new_actor_sprite(const Handles *original, int flag, void *actor) {
     native_two_sprite_test(klass, route);
   return sprite;
 }
-static void change_colour(void *actor, int colour) {
+static void change_colour(void *actor, int requested) {
   int late = late_actor_sprite(actor);
-  if (native_actor_sprite(actor) && !late) {
-    apply_colour(actor, colour, NULL);
+  int native = native_actor_sprite(actor) && !late;
+  if (native && !retry_native_actor(actor, requested)) {
+    apply_native_colour(actor, requested);
     return;
   }
-  SkinCycle cycle = begin_skin_cycle(actor, colour);
+  SkinCycle cycle = begin_skin_cycle(actor, requested);
   for (;;) {
-    colour = cycle.colour;
+    int colour = cycle.colour;
     const Route *route = find_route(actor, colour);
     if (!route && cycle.remaining) {
       if (skip_skin(&cycle, "route_unavailable"))
         continue;
-      return;
+      break;
     }
     void *old = pointer_at(actor, DD_ACTOR_SPRITE_OFFSET);
-    if (late && !route) {
+    if ((late || native) && !route) {
       apply_colour(actor, colour, NULL);
       return;
     }
     if (!route && runtime_enabled && runtime_actor(actor))
       return;
     if (!route || !old || sprite_matches(old, route)) {
-      if (late && route)
+      if ((late || native) && route)
         remember_actor_sprite(actor, old);
       apply_colour(actor, colour, route);
       return;
@@ -1915,7 +1983,7 @@ static void change_colour(void *actor, int colour) {
     if (!sprite) {
       if (skip_skin(&cycle, "sprite_load"))
         continue;
-      return;
+      break;
     }
     bool (*has_animation)(void *, const char *) =
         (void *)(native_address(DD_HAS_ANIMATION));
@@ -1931,7 +1999,7 @@ static void change_colour(void *actor, int colour) {
                 actor, name);
         if (skip_skin(&cycle, "animation_unavailable"))
           continue;
-        return;
+        break;
       }
     }
     void (*set_sprite)(void *, void *) =
@@ -1955,6 +2023,8 @@ static void change_colour(void *actor, int colour) {
         actor, old, sprite, route->skin, route->group, name);
     return;
   }
+  if (native)
+    apply_native_colour(actor, requested);
 }
 static void **preview_sprite_slot(void *actor) {
   void *(*assets)(void) = (void *)(native_address(DD_ASSETS));
@@ -1971,44 +2041,6 @@ static void **preview_sprite_slot(void *actor) {
   }
   return NULL;
 }
-static void change_preview(void *panel, void *actor) {
-  if (late_actor_sprite(actor))
-    change_colour(actor, int_at(actor, 0xb68));
-  int native = native_actor_sprite(actor);
-  const Route *route = native ? NULL : find_route(actor, int_at(actor, 0xb68));
-  if (!native && !route && runtime_enabled && runtime_actor(actor))
-    return;
-  if (!native && !route) {
-    apply_preview(panel, actor, NULL);
-    return;
-  }
-  void **slot = preview_sprite_slot(actor);
-  int restored =
-      native && slot ? restore_native_preview(slot, actor_class(actor)) : 1;
-  if (!restored)
-    return;
-  if (route && slot && *slot && !sprite_matches(*slot, route)) {
-    void *sprite = make_sprite(actor_class(actor), route);
-    if (!sprite)
-      return;
-    if (!remember_custom_preview(slot, sprite)) {
-      discard_sprite(sprite);
-      return;
-    }
-    void *old = *slot;
-    *slot = sprite;
-    apply_preview(panel, actor, route);
-    start_animation(sprite, "idle", 0);
-    discard_sprite(old);
-    dprintf(2, "DD_RIG_PREVIEW_SWAP actor=%p skin=%s source=%s\n", actor,
-            route->skin, route->origin);
-    return;
-  }
-  apply_preview(panel, actor, route);
-  if (restored == 2)
-    start_animation(*slot, "idle", 0);
-}
-
 static void jump_absolute(unsigned char *out, void *destination) {
   out[0] = 0x48;
   out[1] = 0xb8;

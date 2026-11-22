@@ -107,7 +107,8 @@ static void discard_sprite(void *sprite) {
 }
 static const char *animation_name(void *sprite) {
   const void *animation = sprite ? pointer_at(sprite, 0) : NULL;
-  return animation ? pointer_at(animation, 0) : "";
+  const char *name = animation ? pointer_at(animation, 0) : NULL;
+  return name ? name : "";
 }
 static float windows_animation_time(void *sprite) {
   unsigned index = (unsigned)int_at(sprite, 0xc);
@@ -145,30 +146,31 @@ static void *new_actor_sprite(const Handles *original, int flag, void *actor) {
           route ? route->skin : "native");
   return sprite;
 }
-static void change_colour(void *actor, int colour) {
+static void change_colour(void *actor, int requested) {
   int late = late_actor_sprite(actor);
-  if (native_actor_sprite(actor) && !late) {
-    apply_colour(actor, colour, NULL);
+  int native = native_actor_sprite(actor) && !late;
+  if (native && !retry_native_actor(actor, requested)) {
+    apply_native_colour(actor, requested);
     return;
   }
-  SkinCycle cycle = begin_skin_cycle(actor, colour);
+  SkinCycle cycle = begin_skin_cycle(actor, requested);
   for (;;) {
-    colour = cycle.colour;
+    int colour = cycle.colour;
     const Route *route = find_route(actor, colour);
     if (!route && cycle.remaining) {
       if (skip_skin(&cycle, "route_unavailable"))
         continue;
-      return;
+      break;
     }
     void *old = pointer_at(actor, DD_ACTOR_SPRITE_OFFSET);
-    if (late && !route) {
+    if ((late || native) && !route) {
       apply_colour(actor, colour, NULL);
       return;
     }
     if (!route && runtime_actor(actor))
       return;
     if (!route || !old || sprite_matches(old, route)) {
-      if (late && route)
+      if ((late || native) && route)
         remember_actor_sprite(actor, old);
       apply_colour(actor, colour, route);
       return;
@@ -187,7 +189,7 @@ static void change_colour(void *actor, int colour) {
     if (!sprite) {
       if (skip_skin(&cycle, "sprite_load"))
         continue;
-      return;
+      break;
     }
     if (!windows_has_animation(sprite, *name ? name : "idle")) {
       if (*name && strcmp(name, "idle") &&
@@ -202,7 +204,7 @@ static void change_colour(void *actor, int colour) {
                 actor, name);
         if (skip_skin(&cycle, "animation_unavailable"))
           continue;
-        return;
+        break;
       }
     }
     /* MSVC's two event hash containers own heap sentinels, with no embedded
@@ -223,6 +225,8 @@ static void change_colour(void *actor, int colour) {
             route->skin, route->origin);
     return;
   }
+  if (native)
+    apply_native_colour(actor, requested);
 }
 static void **preview_sprite_slot(void *actor) {
   void *head = *(void **)(native_address(DD_PREVIEW_ROOT));
@@ -238,44 +242,6 @@ static void **preview_sprite_slot(void *actor) {
   }
   return NULL;
 }
-static void change_preview(void *panel, void *actor) {
-  if (late_actor_sprite(actor))
-    change_colour(actor, int_at(actor, 0xb68));
-  int native = native_actor_sprite(actor);
-  const Route *route = native ? NULL : find_route(actor, int_at(actor, 0xb68));
-  if (!native && !route && runtime_actor(actor))
-    return;
-  if (!native && !route) {
-    apply_preview(panel, actor, NULL);
-    return;
-  }
-  void **slot = preview_sprite_slot(actor);
-  int restored =
-      native && slot ? restore_native_preview(slot, actor_class(actor)) : 1;
-  if (!restored)
-    return;
-  if (route && slot && *slot && !sprite_matches(*slot, route)) {
-    void *sprite = make_sprite(actor_class(actor), route);
-    if (!sprite)
-      return;
-    if (!remember_custom_preview(slot, sprite)) {
-      discard_sprite(sprite);
-      return;
-    }
-    void *old = *slot;
-    *slot = sprite;
-    apply_preview(panel, actor, route);
-    start_animation(sprite, "idle", 0);
-    discard_sprite(old);
-    dprintf(2, "DD_RIG_PREVIEW_SWAP actor=%p skin=%s source=%s\n", actor,
-            route->skin, route->origin);
-    return;
-  }
-  apply_preview(panel, actor, route);
-  if (restored == 2)
-    start_animation(*slot, "idle", 0);
-}
-
 static void windows_absolute_jump(unsigned char *out, void *destination) {
   out[0] = 0x48;
   out[1] = 0xb8;
