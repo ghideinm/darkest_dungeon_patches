@@ -1,0 +1,32 @@
+# Normalize line endings across Windows / Linux / macOS
+* text=auto eol=lf
+
+# Shell scripts and Git hooks MUST use LF
+*.sh text eol=lf
+.husky/* text eol=lf
+
+# Source, configuration, and documentation files (Windows INI CRLF is applied at bundle time)
+*.c text eol=lf
+*.h text eol=lf
+*.py text eol=lf
+*.ini text eol=lf
+*.xml text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+*.js text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+
+# Binary assets and artifacts
+*.png binary
+*.jpg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.so binary
+*.dll binary
+*.asi binary
+*.exe binary
+*.zip binary

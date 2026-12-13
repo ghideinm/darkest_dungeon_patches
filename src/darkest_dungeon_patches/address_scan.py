@@ -108,7 +108,7 @@ def read_image(path: Path, platform: str) -> list[ImageRange]:
 def bytes_at(ranges: list[ImageRange], address: int, length: int) -> bytes | None:
     for region in ranges:
         offset = address - region.address
-        if 0 <= offset and offset + length <= len(region.data):
+        if offset >= 0 and offset + length <= len(region.data):
             return region.data[offset : offset + length]
     return None
 

@@ -1,4 +1,5 @@
-/* Same-name palettes from different providers must retain distinct portraits. */
+/* Same-name palettes from different providers must retain distinct portraits.
+ */
 #define main basic_skin_cycle_main
 #include "skin_cycle_fixture.c"
 #undef main
@@ -18,7 +19,8 @@ static const void *provider_root(void *device, unsigned index) {
   return providers[index];
 }
 static void palettes(void *archive, NativeFileMatch *files, const char *path,
-                     const char *pattern, int details, int order, bool include) {
+                     const char *pattern, int details, int order,
+                     bool include) {
   (void)archive;
   (void)path;
   (void)pattern;
@@ -114,7 +116,8 @@ int main(int argc, char **argv) {
   put_pointer(node, 0x60, preview_sprite);
   Handle handles[2];
   for (unsigned i = 0; i < total; ++i)
-    load(handles + i, "heroes/alpha/alpha_A/alpha_portrait_roster.png", 0, NULL);
+    load(handles + i, "heroes/alpha/alpha_A/alpha_portrait_roster.png", 0,
+         NULL);
   Handles view = {handles, handles + total, handles + total};
   memcpy(node + 0x28, &view, sizeof(view));
   load_texture = portrait_load;
@@ -134,11 +137,13 @@ int main(int argc, char **argv) {
     fail_portrait = 0;
   }
   unsigned old_releases = portrait_releases;
-  change_preview(klass, actor); /* Existing matching rig still repairs portraits. */
+  change_preview(klass,
+                 actor); /* Existing matching rig still repairs portraits. */
   check_portraits(handles, total);
   assert(!native_actor_sprite(actor));
   assert(loaded_actor || !pointer_at(actor, DD_ACTOR_SPRITE_OFFSET));
-  assert(portrait_releases == old_releases + (unsigned)(atoi(argv[1]) ? total : 0));
+  assert(portrait_releases ==
+         old_releases + (unsigned)(atoi(argv[1]) ? total : 0));
   unsigned loaded = portrait_loads, released = portrait_releases;
   change_colour(actor, (int)total - 1);
   change_preview(klass, actor);
@@ -146,7 +151,8 @@ int main(int argc, char **argv) {
   check_portraits(handles, total);
   assert(portrait_loads == loaded && portrait_releases == released);
   assert(previews == 2);
-  /* No writes or loads when the native vector no longer matches the catalogue. */
+  /* No writes or loads when the native vector no longer matches the catalogue.
+   */
   view.end = handles;
   memcpy(node + 0x28, &view, sizeof(view));
   sync_portraits(actor);

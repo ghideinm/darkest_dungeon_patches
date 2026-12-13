@@ -27,6 +27,7 @@ LINUX_GUARDS = {
                     "be38040000",
                 ],
             ),
+            strict=True,
         )
     ),
     "HOOK_NEW": bytes.fromhex("e8f72eb7ff"),

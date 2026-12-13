@@ -26,7 +26,7 @@ class RuntimeRigFixture:
                 "-Wextra",
                 "-Werror",
                 "-DDD_PATCH_SELFTEST",
-                str((COMMON_NATIVE / "skin_rig_patch.c")),
+                str(COMMON_NATIVE / "skin_rig_patch.c"),
                 "-ldl",
                 "-lm",
                 "-o",
@@ -513,7 +513,7 @@ static void *fixture_realloc(void *data, size_t size) {
 
         def fill(target, names):
             entries = ((ctypes.c_char * 256) * len(names))()
-            for entry, name in zip(entries, names):
+            for entry, name in zip(entries, names, strict=True):
                 entry.value = name.encode()
             self.catalog_vectors.append(entries)
             target.contents.begin = ctypes.addressof(entries)

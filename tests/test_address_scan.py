@@ -94,7 +94,7 @@ int scan(const DdRange *ranges, size_t count, const DdSignature *feature,
                     region.memory_size,
                     region.flags,
                 )
-                for region, buffer in zip(ranges, buffers)
+                for region, buffer in zip(ranges, buffers, strict=True)
             ]
         )
         native = NativeSignature(

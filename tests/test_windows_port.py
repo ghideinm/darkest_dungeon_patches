@@ -36,11 +36,13 @@ class ProxyPayloadTest(unittest.TestCase):
     def test_download_rejects_untrusted_archive_before_extraction(self):
         import io
 
-        with tempfile.TemporaryDirectory(prefix="dd-proxy-download-") as directory:
-            with patch.dict(os.environ, {}, clear=True):
-                with patch("urllib.request.urlopen", return_value=io.BytesIO(b"own wrong archive")):
-                    with self.assertRaisesRegex(ValueError, "archive checksum"):
-                        windows_proxy.acquire(Path(directory) / "winmm.dll")
+        with (
+            tempfile.TemporaryDirectory(prefix="dd-proxy-download-") as directory,
+            patch.dict(os.environ, {}, clear=True),
+            patch("urllib.request.urlopen", return_value=io.BytesIO(b"own wrong archive")),
+            self.assertRaisesRegex(ValueError, "archive checksum"),
+        ):
+            windows_proxy.acquire(Path(directory) / "winmm.dll")
 
 
 class WindowsProfileTest(unittest.TestCase):

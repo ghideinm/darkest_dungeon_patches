@@ -1,14 +1,15 @@
 {
   "name": "darkest_dungeon_patches",
-  "version": "1.0.0",
+  "version": "1.2.3",
   "private": true,
   "description": "Native Linux and Windows engine patches for Darkest Dungeon",
   "scripts": {
-    "format": "uv run --locked ruff check --fix . && uv run --locked ruff format . && clang-format -i src/native/common/*.[ch] src/native/linux/*.[ch] src/native/windows/*.[ch]",
+    "format": "uv run --locked ruff check --fix . && uv run --locked ruff format . && clang-format -i src/native/common/*.[ch] src/native/linux/*.[ch] src/native/windows/*.[ch] tests/*.c",
     "check:python": "uv run --locked ruff check . && uv run --locked ruff format --check .",
-    "check:format": "clang-format --dry-run --Werror src/native/common/*.[ch] src/native/linux/*.[ch] src/native/windows/*.[ch]",
-    "check:tidy": "clang-tidy src/native/common/*.c src/native/linux/*.c --warnings-as-errors='*' -- -std=c11 -Wall -Wextra -Werror && clang-tidy src/native/common/*.c src/native/linux/*.c --warnings-as-errors='*' -- -std=c11 -Wall -Wextra -Werror -DDD_PATCH_SELFTEST",
+    "check:format": "clang-format --dry-run --Werror src/native/common/*.[ch] src/native/linux/*.[ch] src/native/windows/*.[ch] tests/*.c",
+    "check:tidy": "clang-tidy src/native/common/*.c src/native/linux/*.c --warnings-as-errors='*' -- -std=c11 -Wall -Wextra -Werror && clang-tidy src/native/common/*.c src/native/linux/*.c --warnings-as-errors='*' -- -std=c11 -Wall -Wextra -Werror -DDD_PATCH_SELFTEST && clang-tidy src/native/common/*.c src/native/linux/*.c --warnings-as-errors='*' -- -std=c11 -Wall -Wextra -Werror -DDD_RIG_RUNTIME_TEST",
     "check": "pnpm run check:python && pnpm run check:format && pnpm run check:tidy",
+    "test": "uv run --locked manage.py test",
     "prepare": "husky"
   },
   "packageManager": "pnpm@12.16.1",

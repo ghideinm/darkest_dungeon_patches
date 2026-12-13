@@ -50,6 +50,7 @@ class PreloadCompatibilityTest(unittest.TestCase):
             for source, library in zip(
                 [LINUX_NATIVE / "resource_loading_patch.c", COMMON_NATIVE / "skin_rig_patch.c"],
                 libraries,
+                strict=True,
             ):
                 subprocess.run(
                     [*common, "-fPIC", "-shared", str(source), "-ldl", "-lm", "-o", str(library)],
@@ -98,6 +99,7 @@ class PreloadCompatibilityTest(unittest.TestCase):
                             COMMON_NATIVE / "skin_rig_patch.c",
                         ],
                         libraries,
+                        strict=True,
                     ):
                         subprocess.run(
                             [

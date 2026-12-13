@@ -1,4 +1,13 @@
-Checks: clang-analyzer-*
+Checks: >-
+  clang-analyzer-*,
+  bugprone-branch-clone,
+  bugprone-infinite-loop,
+  bugprone-integer-division,
+  bugprone-sizeof-expression,
+  bugprone-suspicious-memset-usage,
+  bugprone-suspicious-semicolon,
+  bugprone-too-small-loop-variable
+HeaderFilterRegex: 'src/native/.*'
 CheckOptions:
   # Only suggest Annex K functions when the target libc provides them.
   clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling:ReportMode: actionable

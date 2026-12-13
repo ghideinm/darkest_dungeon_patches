@@ -1,1 +1,26 @@
-pnpm check
+#!/usr/bin/env sh
+set -e
+
+if command -v pnpm >/dev/null 2>&1; then
+  PNPM_CMD="pnpm"
+elif [ -x "$HOME/.local/share/pnpm/bin/pnpm" ]; then
+  PNPM_CMD="$HOME/.local/share/pnpm/bin/pnpm"
+else
+  echo "[pre-commit] Error: pnpm not found in PATH or \$HOME/.local/share/pnpm/bin/pnpm" >&2
+  exit 1
+fi
+
+if command -v uv >/dev/null 2>&1; then
+  UV_CMD="uv"
+elif [ -x "$HOME/.local/bin/uv" ]; then
+  UV_CMD="$HOME/.local/bin/uv"
+else
+  echo "[pre-commit] Error: uv not found in PATH or \$HOME/.local/bin/uv" >&2
+  exit 1
+fi
+
+echo "[pre-commit] Running lint, format, and clang-tidy checks..."
+"$PNPM_CMD" check
+
+echo "[pre-commit] Running self-contained regression tests..."
+"$UV_CMD" run --locked manage.py test
