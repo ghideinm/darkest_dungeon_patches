@@ -16,10 +16,10 @@ concurrency:
 jobs:
   verify:
     name: Verify Metadata, Style & Tests
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up uv and Python
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
@@ -34,7 +34,7 @@ jobs:
       - name: Install Clang toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang clang-format clang-tidy
+          sudo apt-get install -y --no-install-recommends clang clang-tidy
 
       - name: Check Python style and formatting
         run: |
@@ -43,7 +43,7 @@ jobs:
 
       - name: Check C formatting and static analysis
         run: |
-          clang-format --dry-run --Werror src/native/common/*.[ch] src/native/linux/*.[ch] src/native/windows/*.[ch] tests/*.c
+          uvx clang-format==23.1.5 --dry-run --Werror src/native/common/*.[ch] src/native/linux/*.[ch] src/native/windows/*.[ch] tests/*.c
           clang-tidy src/native/common/*.c src/native/linux/*.c --warnings-as-errors='*' -- -std=c11 -Wall -Wextra -Werror
           clang-tidy src/native/common/*.c src/native/linux/*.c --warnings-as-errors='*' -- -std=c11 -Wall -Wextra -Werror -DDD_PATCH_SELFTEST
           clang-tidy src/native/common/*.c src/native/linux/*.c --warnings-as-errors='*' -- -std=c11 -Wall -Wextra -Werror -DDD_RIG_RUNTIME_TEST
@@ -65,7 +65,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up uv and Python
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
@@ -84,7 +84,7 @@ jobs:
 
       - name: Cache pinned Windows LLVM-MinGW toolchain
         id: mingw-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/dd_toolchain/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64
           key: llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64-55064b60
@@ -113,7 +113,7 @@ jobs:
           (cd "$RUNNER_TEMP/release" && sha256sum darkest_dungeon_patches.zip > SHA256SUMS.txt && cat SHA256SUMS.txt)
 
       - name: Upload combined release artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: darkest_dungeon_patches
           path: |
@@ -126,16 +126,16 @@ jobs:
     name: Publish GitHub Release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     permissions:
       actions: read
       contents: write
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: darkest_dungeon_patches
           path: release
@@ -157,7 +157,7 @@ jobs:
           PY
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3.0.6
         with:
           body_path: release/notes.md
           generate_release_notes: true

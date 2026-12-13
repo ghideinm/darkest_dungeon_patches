@@ -16,10 +16,10 @@ concurrency:
 jobs:
   linux-check:
     name: Lint, Format, Tidy & Linux Tests
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up uv and Python
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
@@ -34,7 +34,7 @@ jobs:
       - name: Install Clang toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang clang-format clang-tidy
+          sudo apt-get install -y --no-install-recommends clang clang-tidy
 
       - name: Check Python style and formatting
         run: |
@@ -42,7 +42,7 @@ jobs:
           uv run --locked ruff format --check .
 
       - name: Check C formatting (LLVM style)
-        run: clang-format --dry-run --Werror src/native/common/*.[ch] src/native/linux/*.[ch] src/native/windows/*.[ch] tests/*.c
+        run: uvx clang-format==23.1.5 --dry-run --Werror src/native/common/*.[ch] src/native/linux/*.[ch] src/native/windows/*.[ch] tests/*.c
 
       - name: Run clang-tidy static analysis
         run: |
@@ -51,7 +51,7 @@ jobs:
           clang-tidy src/native/common/*.c src/native/linux/*.c --warnings-as-errors='*' -- -std=c11 -Wall -Wextra -Werror -DDD_RIG_RUNTIME_TEST
 
       - name: Verify release metadata consistency
-        run: uv run --locked manage.py verify_release
+        run: uv run --locked manage.py verify_release --require-changelog
 
       - name: Run self-contained Linux regression tests
         run: uv run --locked manage.py test
@@ -61,7 +61,7 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up uv and Python
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
@@ -76,11 +76,11 @@ jobs:
       - name: Install host Clang and Wine64
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang wine64
+          sudo apt-get install -y --no-install-recommends clang wine wine64
 
       - name: Cache pinned Windows LLVM-MinGW toolchain
         id: mingw-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/dd_toolchain/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64
           key: llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64-55064b60
@@ -100,8 +100,14 @@ jobs:
 
       - name: Export Windows toolchain environment
         run: |
+          WINE_BIN="$(command -v wine64 || command -v wine64-stable || command -v wine || true)"
+          if [ -z "$WINE_BIN" ]; then
+            echo "::error::No wine64/wine executable found after installation"
+            exit 1
+          fi
+          "$WINE_BIN" --version
           echo "DD_WINDOWS_CC=${{ runner.temp }}/dd_toolchain/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64/bin/x86_64-w64-mingw32-clang" >> "$GITHUB_ENV"
-          echo "DD_WINDOWS_RUNNER=wine64" >> "$GITHUB_ENV"
+          echo "DD_WINDOWS_RUNNER=$WINE_BIN" >> "$GITHUB_ENV"
           echo "WINEPREFIX=${{ runner.temp }}/wineprefix" >> "$GITHUB_ENV"
           echo "WINEDEBUG=-all" >> "$GITHUB_ENV"
           echo "WINEDLLOVERRIDES=mscoree,mshtml=d;winemenubuilder.exe=d" >> "$GITHUB_ENV"
@@ -119,18 +125,18 @@ jobs:
   commitlint:
     name: Commitlint
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Setup pnpm
-        uses: pnpm/action-setup@v4
+        uses: pnpm/action-setup@v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: 22
           cache: pnpm
