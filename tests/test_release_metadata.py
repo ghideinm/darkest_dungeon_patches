@@ -107,6 +107,7 @@ class ReleaseBundleLayoutTest(unittest.TestCase):
             )
             self.assertIn("LICENSE", result["files"])
             self.assertIn("README.md", result["files"])
+            self.assertIn("README.en.md", result["files"])
             self.assertIn("SHA256SUMS", result["files"])
             self.assertIn("manual_winmm.zip", result["files"])
             self.assertIn("ultimate_asi_loader_license.txt", result["files"])
@@ -116,6 +117,7 @@ class ReleaseBundleLayoutTest(unittest.TestCase):
             with zipfile.ZipFile(archive) as zf:
                 names = set(zf.namelist())
                 self.assertIn("darkest_dungeon_patches/LICENSE", names)
+                self.assertIn("darkest_dungeon_patches/README.en.md", names)
                 self.assertIn("darkest_dungeon_patches/SHA256SUMS", names)
                 self.assertIn("darkest_dungeon_patches/manual_winmm.zip", names)
 

@@ -41,10 +41,8 @@ def build(
             check=True,
         )
     windows = compile_binaries(root, windows_cc, windows_proxy)
-    shutil.copyfile(HERE / "README.md", root / "README.md")
-    if (HERE / "README.en.md").exists():
-        shutil.copyfile(HERE / "README.en.md", root / "README.en.md")
-    shutil.copyfile(HERE / "LICENSE", root / "LICENSE")
+    for name in ("README.md", "README.en.md", "LICENSE"):
+        shutil.copyfile(HERE / name, root / name)
     for name in ("cover.png", "preview_icon.png", "project.xml"):
         shutil.copyfile(HERE / "workshop" / name, root / name)
     shutil.copyfile(

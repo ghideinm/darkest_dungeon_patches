@@ -1,0 +1,19 @@
+name: Feature Request
+description: Suggest an improvement to the engine patches, configuration, or tooling
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Use Case
+      description: What gameplay, modding, or compatibility limitation does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the expected behavior across Linux x86-64 and/or Windows x64.
+    validations:
+      required: true

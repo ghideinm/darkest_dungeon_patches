@@ -1,0 +1,46 @@
+name: Bug Report
+description: Report a bug, compatibility issue, or crash in Darkest Dungeon Patches
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: input
+    id: patch_version
+    attributes:
+      label: Patch Version
+      placeholder: e.g. v1.2.3
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Operating System / Platform
+      options:
+        - Windows x64 (Steam)
+        - Windows x64 (Non-Steam / _windowsnosteam)
+        - Linux x86-64 (Native Steam)
+        - Other
+    validations:
+      required: true
+  - type: dropdown
+    id: loader
+    attributes:
+      label: Loading Method
+      options:
+        - Windows - Darkest Dungeon DLL Mod Loader
+        - Windows - Manual WinMM Proxy (winmm.dll)
+        - Linux - Steam LD_PRELOAD
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue, active mods (if skin-related), and clear steps to reproduce.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Diagnostic Log (dd_engine_patch.log)
+      description: Enable file logging (`log_to_file=1` in INI on Windows, `DD_LOG_TO_FILE=1` on Linux) and paste the relevant excerpt.
+      render: text
