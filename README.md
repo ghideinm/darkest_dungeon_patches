@@ -194,8 +194,8 @@ darkest_dungeon_patches/
 ├── src/
 │   ├── darkest_dungeon_patches/  # 离线特征校验、跨平台构建、SSOT 校验与打包工具
 │   └── native/
-│       ├── common/               # 跨平台公共特征扫描、配置解析与骨架路由补丁
-│       ├── linux/                # Linux x86-64 ELF 映射、资源缓冲与原生画布补丁
+│       ├── common/               # 特征扫描、配置解析、集中 ABI 布局、路由/目录/发现与公共 Hook
+│       ├── linux/                # Linux x86-64 ELF 映射、资源缓冲、原生画布与皮肤 Hook 原语
 │       └── windows/              # Windows x64 PE 映射、线程暂停写入、延迟画布与资源池补丁
 ├── tests/                        # 自包含单元与集成测试（零外部游戏依赖）
 └── workshop/                     # Steam 创意工坊封面、图标与 project.xml 元数据

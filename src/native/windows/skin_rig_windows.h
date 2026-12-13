@@ -4,34 +4,43 @@
 #include "windows_profile.h"
 
 static unsigned windows_colour_count(void *klass) {
-  uintptr_t begin = (uintptr_t)pointer_at(klass, 0x5e0);
-  uintptr_t end = (uintptr_t)pointer_at(klass, 0x5e8);
-  if (end < begin || (end - begin) % 512 || (end - begin) / 512 > UINT_MAX)
+  uintptr_t begin =
+      (uintptr_t)pointer_at(klass, DD_WIN_CLASS_COLOURS_BEGIN_OFFSET);
+  uintptr_t end = (uintptr_t)pointer_at(klass, DD_WIN_CLASS_COLOURS_END_OFFSET);
+  if (end < begin || (end - begin) % DD_WIN_COLOUR_PATH_STRIDE ||
+      (end - begin) / DD_WIN_COLOUR_PATH_STRIDE > UINT_MAX)
     return 0;
-  return (unsigned)((end - begin) / 512);
+  return (unsigned)((end - begin) / DD_WIN_COLOUR_PATH_STRIDE);
 }
 static const char *windows_colour_path(void *klass, unsigned index) {
   return index < windows_colour_count(klass)
-             ? (const char *)pointer_at(klass, 0x5e0) + index * 512
+             ? (const char *)pointer_at(klass,
+                                        DD_WIN_CLASS_COLOURS_BEGIN_OFFSET) +
+                   (size_t)index * DD_WIN_COLOUR_PATH_STRIDE
              : NULL;
 }
 static unsigned windows_alternate_count(void *device) {
-  uintptr_t begin = (uintptr_t)pointer_at(device, 8);
-  uintptr_t end = (uintptr_t)pointer_at(device, 16);
-  if (end < begin || (end - begin) % 0x210 || (end - begin) / 0x210 >= UINT_MAX)
+  uintptr_t begin =
+      (uintptr_t)pointer_at(device, DD_WIN_DEVICE_ALTS_BEGIN_OFFSET);
+  uintptr_t end = (uintptr_t)pointer_at(device, DD_WIN_DEVICE_ALTS_END_OFFSET);
+  if (end < begin || (end - begin) % DD_ALT_ROOT_STRIDE ||
+      (end - begin) / DD_ALT_ROOT_STRIDE >= UINT_MAX)
     return UINT_MAX;
-  return (unsigned)((end - begin) / 0x210);
+  return (unsigned)((end - begin) / DD_ALT_ROOT_STRIDE);
 }
 static const void *windows_alternate_root(void *device, unsigned index) {
   return index < windows_alternate_count(device)
-             ? (const char *)pointer_at(device, 8) + index * 0x210
+             ? (const char *)pointer_at(device,
+                                        DD_WIN_DEVICE_ALTS_BEGIN_OFFSET) +
+                   (size_t)index * DD_ALT_ROOT_STRIDE
              : NULL;
 }
 static void windows_match_device(NativeFileMatch *files, void *device,
                                  const char *directory, const char *pattern,
                                  int details, int order, int flags) {
   void (*find)(void *, NativeFileMatch *, const char *, const char *, int, int,
-               bool) = pointer_at(pointer_at(device, 0), 0x48);
+               bool) =
+      pointer_at(pointer_at(device, 0), DD_WIN_DEVICE_MATCH_VTABLE_OFFSET);
   find(device, files, directory, pattern, details, order, (flags & 4) != 0);
 }
 static PaletteRootMatch original_find_root;
@@ -65,13 +74,14 @@ static void windows_match_files(NativeFileMatch *files, int mount,
 static bool windows_full_path(void *storage, int mount, const char *request,
                               char *out, unsigned capacity) {
   (void)mount;
-  unsigned char info[0x448] = {0};
+  unsigned char info[DD_WIN_QUERY_INFO_SIZE] = {0};
   void (*query)(void *, void *, const char *, void *) =
       (void *)(native_address(DD_QUERY_FILE));
   query(storage, data_device(), request, info);
-  if (!int_at(info, 0x440) || !memchr(info + 0x200, 0, 512))
+  if (!int_at(info, DD_WIN_QUERY_FOUND_OFFSET) ||
+      !memchr(info + DD_WIN_QUERY_PATH_OFFSET, 0, 512))
     return false;
-  const char *actual = (const char *)info + 0x200;
+  const char *actual = (const char *)info + DD_WIN_QUERY_PATH_OFFSET;
   if (strlen(actual) >= capacity)
     return false;
   strcpy(out, actual);
@@ -82,14 +92,16 @@ static bool windows_full_path(void *storage, int mount, const char *request,
 }
 static const char *windows_resource_name(void *manager, const Handle *handle) {
   if (!manager || handle->index < 0 || handle->generation < 0 ||
-      (unsigned)handle->index >= (unsigned)int_at(manager, 0xa0))
+      (unsigned)handle->index >=
+          (unsigned)int_at(manager, DD_WIN_RESOURCE_COUNT_OFFSET))
     return NULL;
   const char *entry =
-      (const char *)pointer_at(manager, 0x98) + (size_t)handle->index * 0x120;
-  if (int_at(entry, 0x114) != handle->generation ||
-      !memchr(entry + 0x10, 0, 256))
+      (const char *)pointer_at(manager, DD_WIN_RESOURCE_ENTRIES_OFFSET) +
+      (size_t)handle->index * DD_WIN_RESOURCE_ENTRY_STRIDE;
+  if (int_at(entry, DD_WIN_RESOURCE_GEN_OFFSET) != handle->generation ||
+      !memchr(entry + DD_WIN_RESOURCE_NAME_OFFSET, 0, 256))
     return NULL;
-  return entry + 0x10;
+  return entry + DD_WIN_RESOURCE_NAME_OFFSET;
 }
 static void windows_release_spine(Handle *handle) {
   void *manager = *(void **)(native_address(DD_RESOURCE));
@@ -106,38 +118,47 @@ static void discard_sprite(void *sprite) {
   append((void *)(native_address(DD_DEFERRED_LIST)), &sprite);
 }
 static const char *animation_name(void *sprite) {
-  const void *animation = sprite ? pointer_at(sprite, 0) : NULL;
+  const void *animation =
+      sprite ? pointer_at(sprite, DD_SPRITE_ANIMATION_OFFSET) : NULL;
   const char *name = animation ? pointer_at(animation, 0) : NULL;
   return name ? name : "";
 }
-static float windows_animation_time(void *sprite) {
-  unsigned index = (unsigned)int_at(sprite, 0xc);
-  const char *first = pointer_at(sprite, 0x20);
-  const char *end = pointer_at(sprite, 0x28);
-  if (!first || end < first || index >= (size_t)(end - first) / 0x30)
+static float platform_animation_time(void *sprite) {
+  unsigned index = (unsigned)int_at(sprite, DD_SPRITE_ACTIVE_INDEX_OFFSET);
+  const char *first = pointer_at(sprite, DD_SPRITE_STATES_BEGIN_OFFSET);
+  const char *end = pointer_at(sprite, DD_SPRITE_STATES_END_OFFSET);
+  if (!first || end < first ||
+      index >= (size_t)(end - first) / DD_SPINE_STATE_STRIDE)
     return 0;
-  void *state = pointer_at(first + index * 0x30, 0x18);
-  void *tracks = state ? pointer_at(state, 0x20) : NULL;
+  void *state = pointer_at(first + (size_t)index * DD_SPINE_STATE_STRIDE,
+                           DD_WIN_SPINE_STATE_TRACK_OFFSET);
+  void *tracks = state ? pointer_at(state, DD_WIN_TRACK_LIST_OFFSET) : NULL;
   void *track = tracks ? pointer_at(tracks, 0) : NULL;
   float time = 0;
   if (track)
-    memcpy(&time, (char *)track + 0x28, sizeof(time));
+    memcpy(&time, (char *)track + DD_WIN_TRACK_TIME_OFFSET, sizeof(time));
   return time;
 }
-static int windows_has_animation(void *sprite, const char *name) {
+static int platform_has_animation(void *sprite, const char *name) {
   float (*length)(void *, const char *) =
       (void *)(native_address(DD_ANIMATION_LENGTH));
   return length(sprite, name) > 0;
 }
-static void start_animation(void *sprite, const char *name, float time) {
-  const char *chosen = name && *name ? name : "idle";
-  set_animation(sprite, chosen, 1, 1);
-  float (*length)(void *, const char *) =
-      (void *)(native_address(DD_ANIMATION_LENGTH));
-  float seconds = length(sprite, chosen);
-  void (*set_time)(void *, float) = (void *)(native_address(DD_SET_TIME));
-  if (isfinite(time) && time >= 0 && seconds > 0)
-    set_time(sprite, fmodf(time, seconds));
+static void platform_install_actor_sprite(void *actor, void *old,
+                                          void *sprite) {
+  /* MSVC's two event hash containers own heap sentinels, with no embedded
+   * self pointers. Transfer their ownership as a pair, including dirty state,
+   * so the native captured-Hero step callback survives without fabricating a
+   * std::function using another compiler's C++ ABI. New empty containers go
+   * to the old sprite and are reclaimed through native deferred deletion. */
+  unsigned char callbacks[DD_WIN_SPRITE_EVENT_MAPS_SIZE];
+  memcpy(callbacks, (char *)old + DD_WIN_SPRITE_EVENT_MAPS_OFFSET,
+         sizeof(callbacks));
+  memcpy((char *)old + DD_WIN_SPRITE_EVENT_MAPS_OFFSET,
+         (char *)sprite + DD_WIN_SPRITE_EVENT_MAPS_OFFSET, sizeof(callbacks));
+  memcpy((char *)sprite + DD_WIN_SPRITE_EVENT_MAPS_OFFSET, callbacks,
+         sizeof(callbacks));
+  memcpy((char *)actor + DD_ACTOR_SPRITE_OFFSET, &sprite, sizeof(sprite));
 }
 static void *new_actor_sprite(const Handles *original, int flag, void *actor) {
   const Route *route;
@@ -146,99 +167,18 @@ static void *new_actor_sprite(const Handles *original, int flag, void *actor) {
           route ? route->skin : "native");
   return sprite;
 }
-static void change_colour(void *actor, int requested) {
-  int late = late_actor_sprite(actor);
-  int native = native_actor_sprite(actor) && !late;
-  if (native && !retry_native_actor(actor, requested)) {
-    apply_native_colour(actor, requested);
-    return;
-  }
-  SkinCycle cycle = begin_skin_cycle(actor, requested);
-  for (;;) {
-    int colour = cycle.colour;
-    const Route *route = find_route(actor, colour);
-    if (!route && cycle.remaining) {
-      if (skip_skin(&cycle, "route_unavailable"))
-        continue;
-      break;
-    }
-    void *old = pointer_at(actor, DD_ACTOR_SPRITE_OFFSET);
-    if ((late || native) && !route) {
-      apply_colour(actor, colour, NULL);
-      return;
-    }
-    if (!route && runtime_actor(actor))
-      return;
-    if (!route || !old || sprite_matches(old, route)) {
-      if ((late || native) && route)
-        remember_actor_sprite(actor, old);
-      apply_colour(actor, colour, route);
-      return;
-    }
-    char name[256];
-    snprintf(name, sizeof(name), "%s", animation_name(old));
-    int stable = !strcmp(name, "idle") || !strcmp(name, "walk") ||
-                 !strcmp(name, "combat") || !*name;
-    if (!stable || pointer_at(old, 0x38) != pointer_at(old, 0x40)) {
-      dprintf(2, "DD_RIG_SKIN_REFUSED_BUSY actor=%p animation=%s\n", actor,
-              name);
-      return;
-    }
-    float time = *name ? windows_animation_time(old) : 0;
-    void *sprite = make_sprite(actor_class(actor), route);
-    if (!sprite) {
-      if (skip_skin(&cycle, "sprite_load"))
-        continue;
-      break;
-    }
-    if (!windows_has_animation(sprite, *name ? name : "idle")) {
-      if (*name && strcmp(name, "idle") &&
-          windows_has_animation(sprite, "idle")) {
-        dprintf(2, "DD_RIG_SKIN_ANIMATION_FALLBACK actor=%p from=%s to=idle\n",
-                actor, name);
-        memcpy(name, "idle", sizeof("idle"));
-        time = 0;
-      } else {
-        discard_sprite(sprite);
-        dprintf(2, "DD_RIG_SKIN_REFUSED_ANIMATION actor=%p animation=%s\n",
-                actor, name);
-        if (skip_skin(&cycle, "animation_unavailable"))
-          continue;
-        break;
-      }
-    }
-    /* MSVC's two event hash containers own heap sentinels, with no embedded
-     * self pointers. Transfer their ownership as a pair, including dirty state,
-     * so the native captured-Hero step callback survives without fabricating a
-     * std::function using another compiler's C++ ABI. New empty containers go
-     * to the old sprite and are reclaimed through native deferred deletion. */
-    unsigned char callbacks[0x88];
-    memcpy(callbacks, (char *)old + 0x50, sizeof(callbacks));
-    memcpy((char *)old + 0x50, (char *)sprite + 0x50, sizeof(callbacks));
-    memcpy((char *)sprite + 0x50, callbacks, sizeof(callbacks));
-    memcpy((char *)actor + DD_ACTOR_SPRITE_OFFSET, &sprite, sizeof(sprite));
-    remember_actor_sprite(actor, sprite);
-    apply_colour(actor, colour, route);
-    start_animation(sprite, name, time);
-    discard_sprite(old);
-    dprintf(2, "DD_RIG_ACTOR_SWAP actor=%p skin=%s source=%s\n", actor,
-            route->skin, route->origin);
-    return;
-  }
-  if (native)
-    apply_native_colour(actor, requested);
-}
 static void **preview_sprite_slot(void *actor) {
   void *head = *(void **)(native_address(DD_PREVIEW_ROOT));
-  void *node = head ? pointer_at(head, 8) : NULL;
-  unsigned id = (unsigned)int_at(actor_class(actor), 0xd4);
+  void *node = head ? pointer_at(head, DD_WIN_RBTREE_HEAD_ROOT_OFFSET) : NULL;
+  unsigned id = (unsigned)int_at(actor_class(actor), DD_CLASS_ID_OFFSET);
   for (unsigned depth = 0; node && depth < 64; ++depth) {
-    if (*(unsigned char *)((char *)node + 0x19))
+    if (*(unsigned char *)((char *)node + DD_WIN_RBTREE_ISNIL_OFFSET))
       break;
-    unsigned key = (unsigned)int_at(node, 0x20);
+    unsigned key = (unsigned)int_at(node, DD_WIN_RBTREE_KEY_OFFSET);
     if (key == id)
-      return (void **)((char *)node + 0x60);
-    node = pointer_at(node, id < key ? 0 : 0x10);
+      return (void **)((char *)node + DD_PREVIEW_NODE_SPRITE_OFFSET);
+    node = pointer_at(node, id < key ? DD_WIN_RBTREE_LEFT_OFFSET
+                                     : DD_WIN_RBTREE_RIGHT_OFFSET);
   }
   return NULL;
 }

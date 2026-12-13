@@ -13,7 +13,9 @@ static void windows_prepare_buffer(void *manager, void *job) {
   void *buffer = pointer_at(job, 0);
   void **owner = NULL;
   for (size_t i = 0; i < DD_WINDOWS_RESOURCE_BUFFERS; ++i) {
-    void **slot = (void **)((char *)manager + 0x20 + i * sizeof(void *));
+    void **slot =
+        (void **)((char *)manager + DD_WIN_RESOURCE_POOL_SLOTS_OFFSET +
+                  i * sizeof(void *));
     if (*slot == buffer) {
       owner = slot;
       break;

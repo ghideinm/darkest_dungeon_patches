@@ -1,0 +1,465 @@
+#ifndef DD_RIG_ROUTE_MAP_H
+#define DD_RIG_ROUTE_MAP_H
+
+/* Core route/rig data structures, dynamic storage helpers, atlas/skeleton
+ * directory matching, and legacy DD_RIG_MAP parsing. Included by
+ * skin_rig_patch.c. */
+typedef struct {
+  int index, generation;
+  void *cached;
+} Handle;
+typedef struct {
+  Handle *begin, *end, *capacity;
+} Handles;
+typedef struct {
+  char key[256], palette[512];
+} RigEntry;
+typedef struct {
+  RigEntry *entries;
+  size_t count, capacity;
+} RigPlan;
+typedef struct {
+  char skin[256], hero[256], group[64], prefix[160];
+  char origin[512];
+  RigPlan *plan;
+  int tested;
+} Route;
+/* Only pointer tables move on growth: active routes retain stable addresses. */
+static Route **routes;
+static size_t route_count, route_capacity;
+
+static void *grow_array(void *data, size_t *capacity, size_t count,
+                        size_t stride, size_t initial) {
+  if (count <= *capacity)
+    return data;
+  size_t maximum = PTRDIFF_MAX / stride;
+  if (count > maximum)
+    return NULL;
+  size_t next =
+      *capacity ? *capacity : (initial && initial < maximum ? initial : count);
+  while (next < count)
+    next = next > maximum / 2 ? count : next * 2;
+  void *grown = realloc(data, next * stride);
+  if (grown)
+    *capacity = next;
+  return grown;
+}
+/* Constructor fallbacks are initialized by the original colour hook before an
+ * explicit colour change can recover them. A tracking allocation failure
+ * disables adoption of unknown actors: they might be unrecorded fallbacks.
+ */
+typedef struct ActorSprite {
+  void *actor, *sprite;
+  int routed, pending, fallback_initialized;
+  struct ActorSprite *next;
+} ActorSprite;
+static ActorSprite *actor_sprites;
+#ifndef DD_PATCH_SELFTEST
+static int actor_tracking_failed;
+static ActorSprite *actor_sprite_slot(void *actor, int create) {
+  for (ActorSprite *entry = actor_sprites; entry; entry = entry->next)
+    if (entry->actor == actor)
+      return entry;
+  if (!create)
+    return NULL;
+  ActorSprite *entry = calloc(1, sizeof(*entry));
+  if (entry) {
+    entry->actor = actor;
+    entry->next = actor_sprites;
+    actor_sprites = entry;
+  } else
+    actor_tracking_failed = 1;
+  return entry;
+}
+#endif
+static void clear_routes(void) {
+#ifndef DD_PATCH_SELFTEST
+  actor_tracking_failed = 0;
+#endif
+  while (actor_sprites) {
+    ActorSprite *next = actor_sprites->next;
+    free(actor_sprites);
+    actor_sprites = next;
+  }
+  for (size_t i = 0; i < route_count; ++i) {
+    if (routes[i]->plan) {
+      free(routes[i]->plan->entries);
+      free(routes[i]->plan);
+    }
+    free(routes[i]);
+  }
+  free(routes);
+  routes = NULL;
+  route_count = route_capacity = 0;
+}
+static Route *append_route(const Route *value) {
+  if (route_count == SIZE_MAX)
+    return NULL;
+  Route **grown = grow_array(routes, &route_capacity, route_count + 1,
+                             sizeof(*routes), dd_config.cache_initial_capacity);
+  if (!grown)
+    return NULL;
+  routes = grown;
+  Route *route = malloc(sizeof(*route));
+  if (!route)
+    return NULL;
+  *route = *value;
+  routes[route_count++] = route;
+  return route;
+}
+
+static int path_join(char *out, size_t capacity, const char *a, const char *b) {
+  size_t first = strlen(a), second = strlen(b);
+  if (first >= capacity || second >= capacity - first)
+    return 0;
+  memmove(out, a, first);
+  memmove(out + first, b, second + 1);
+  return 1;
+}
+static int append_file_name(NativeFileMatch *files, const char *name) {
+  size_t count, capacity;
+  if (!file_match_count(files, &count) ||
+      strlen(name) >= sizeof(*files->begin) || count == SIZE_MAX)
+    return 0;
+  capacity = files->begin ? (size_t)(files->capacity - files->begin) : 0;
+  void *grown =
+      grow_array(files->begin, &capacity, count + 1, sizeof(*files->begin), 16);
+  if (!grown)
+    return 0;
+  files->begin = grown;
+  files->end = files->begin + count + 1;
+  files->capacity = files->begin + capacity;
+  snprintf(files->begin[count], sizeof(*files->begin), "%s", name);
+  return 1;
+}
+static int compare_names(const void *a, const void *b) { return strcmp(a, b); }
+static int rig_files(const char *directory, NativeFileMatch *files) {
+  DIR *dir = opendir(directory);
+  if (!dir)
+    return errno == ENOENT ? 0 : -1;
+  int valid = 1;
+  struct dirent *entry;
+  while ((entry = readdir(dir))) {
+    size_t n = strlen(entry->d_name);
+    if (n < 6 || strcmp(entry->d_name + n - 5, ".skel"))
+      continue;
+    /* Copies produced by the optional legacy packager are not source rigs. */
+    if (strstr(entry->d_name, ".rig_vanilla.") ||
+        strstr(entry->d_name, ".sprite.rig_"))
+      continue;
+    char key[256], atlas[512];
+    struct stat info;
+    if (n >= 256 ||
+        snprintf(key, sizeof(key), ">%s/%s", directory, entry->d_name) >=
+            (int)sizeof(key) ||
+        stat(key + 1, &info) || !S_ISREG(info.st_mode) || info.st_size == 0 ||
+        (uint64_t)info.st_size > dd_rig_file_limit() ||
+        snprintf(atlas, sizeof(atlas), "%s/%.*s.atlas", directory, (int)n - 5,
+                 entry->d_name) >= (int)sizeof(atlas) ||
+        stat(atlas, &info) || !S_ISREG(info.st_mode) || info.st_size == 0 ||
+        !append_file_name(files, entry->d_name)) {
+      valid = 0;
+      break;
+    }
+  }
+  closedir(dir);
+  size_t count;
+  if (!file_match_count(files, &count))
+    return -1;
+  if (count && files->begin)
+    qsort(files->begin, count, sizeof(*files->begin), compare_names);
+  return valid ? (count ? 1 : 0) : -1;
+}
+static int image_name(const char *name) {
+  const char *extension = strrchr(name, '.');
+  return extension &&
+         (!strcasecmp(extension, ".png") || !strcasecmp(extension, ".tga"));
+}
+typedef struct {
+  char **names;
+  size_t count, capacity;
+} AtlasPages;
+static void clear_atlas_pages(AtlasPages *pages) {
+  for (size_t i = 0; i < pages->count; ++i)
+    free(pages->names[i]);
+  free(pages->names);
+}
+static int append_atlas_page(AtlasPages *pages, const char *name) {
+  if (pages->count == SIZE_MAX)
+    return 0;
+  char **grown = grow_array(pages->names, &pages->capacity, pages->count + 1,
+                            sizeof(*pages->names), 16);
+  if (!grown)
+    return 0;
+  pages->names = grown;
+  size_t length = strlen(name) + 1;
+  char *owned = malloc(length);
+  if (!owned)
+    return 0;
+  memcpy(owned, name, length);
+  pages->names[pages->count++] = owned;
+  return 1;
+}
+static int atlas_pages(const char *atlas, AtlasPages *files) {
+  FILE *input = fopen(atlas, "r");
+  if (!input)
+    return -1;
+  char line[1024], page[1024] = {0};
+  int valid = 1;
+  while (fgets(line, sizeof(line), input)) {
+    if (!strchr(line, '\n') && !feof(input)) {
+      valid = 0;
+      break;
+    }
+    size_t length = strcspn(line, "\r\n");
+    if (length >= sizeof(line)) {
+      valid = 0;
+      break;
+    }
+    line[length] = 0;
+    if (*page && (!strncmp(line, "size:", 5) || !strncmp(line, "format:", 7) ||
+                  !strncmp(line, "filter:", 7))) {
+      if (!append_atlas_page(files, page)) {
+        valid = 0;
+        break;
+      }
+    }
+    if (*line && !strchr(" \t", line[0]) && image_name(line))
+      memcpy(page, line, strlen(line) + 1);
+    else
+      *page = 0;
+  }
+  valid = valid && !ferror(input) && files->count;
+  fclose(input);
+  return valid ? 1 : -1;
+}
+static int atlas_uses_file(const char *atlas, const char *file) {
+  AtlasPages files = {0};
+  int result = atlas_pages(atlas, &files);
+  if (result == 1) {
+    result = 0;
+    for (size_t i = 0; i < files.count; ++i) {
+      const char *page = files.names[i], *leaf = strrchr(page, '/');
+      if (!strcmp(leaf ? leaf + 1 : page, file))
+        result = 1;
+    }
+  }
+  clear_atlas_pages(&files);
+  return result;
+}
+static int add_rig_key(RigPlan *plan, const char *key) {
+  const char *leaf = strrchr(key, '/');
+  if (!leaf || strlen(key) >= sizeof(plan->entries[0].key))
+    return 0;
+  for (size_t i = 0; i < plan->count; ++i) {
+    if (!strcmp(plan->entries[i].key, key))
+      return 1;
+    const char *other = strrchr(plan->entries[i].key, '/');
+    if (other && !strcmp(other, leaf)) {
+      dprintf(2, "DD_RIG_RESOURCE_CONFLICT first=%s other=%s\n",
+              plan->entries[i].key, key);
+      return 0;
+    }
+  }
+  if (plan->count == SIZE_MAX)
+    return 0;
+  RigEntry *grown = grow_array(plan->entries, &plan->capacity, plan->count + 1,
+                               sizeof(*plan->entries), 16);
+  if (!grown)
+    return 0;
+  plan->entries = grown;
+  RigEntry *entry = plan->entries + plan->count++;
+  *entry = (RigEntry){0};
+  memcpy(entry->key, key, strlen(key) + 1);
+  return 1;
+}
+static int compare_rigs(const void *a, const void *b) {
+  return strcmp(((const RigEntry *)a)->key, ((const RigEntry *)b)->key);
+}
+static void sort_plan(RigPlan *plan) {
+  if (plan->count)
+    qsort(plan->entries, plan->count, sizeof(*plan->entries), compare_rigs);
+}
+#ifndef DD_PATCH_SELFTEST
+static int same_plan(const RigPlan *a, const RigPlan *b) {
+  if (!a || !b || a->count != b->count)
+    return 0;
+  for (size_t i = 0; i < a->count; ++i)
+    if (strcmp(a->entries[i].key, b->entries[i].key) ||
+        strcmp(a->entries[i].palette, b->entries[i].palette))
+      return 0;
+  return 1;
+}
+#endif
+static int matching_rigs(const char *directory, const char *file,
+                         RigPlan *plan) {
+  NativeFileMatch files = {0};
+  int result = rig_files(directory, &files);
+  if (result != 1) {
+    free(files.begin);
+    return result;
+  }
+  size_t count = (size_t)(files.end - files.begin);
+  for (size_t i = 0; i < count; ++i) {
+    char atlas[512], key[256];
+    const char *name = files.begin[i];
+    size_t length = strlen(name);
+    int n = snprintf(atlas, sizeof(atlas), "%s/%.*s.atlas", directory,
+                     (int)length - 5, name);
+    if (n < 0 || (size_t)n >= sizeof(atlas)) {
+      result = -1;
+      break;
+    }
+    int uses = atlas_uses_file(atlas, file);
+    if (uses < 0) {
+      result = -1;
+      break;
+    }
+    if (!uses)
+      continue;
+    n = snprintf(key, sizeof(key), ">%s/%s", directory, name);
+    if (n < 0 || (size_t)n >= sizeof(key) || !add_rig_key(plan, key)) {
+      result = -1;
+      break;
+    }
+  }
+  free(files.begin);
+  return result < 0 ? -1 : (plan->count ? 1 : 0);
+}
+/* Match each texture to its atlas and skeleton. Independent actions may come
+ * from different providers, including official DLC. */
+static int source_rigs(const char *skin, const char *file, const char *full,
+                       RigPlan *plan) {
+  char tail[512], origin[512], hero[256], candidate[512];
+  if (strncmp(skin, "heroes/", 7) ||
+      !path_join(tail, sizeof(tail), skin, "/anim/") ||
+      !path_join(tail, sizeof(tail), tail, file))
+    return -1;
+  size_t n = strlen(full), length = strlen(tail);
+  if (n < length || strcmp(full + n - length, tail) ||
+      n - length >= sizeof(origin))
+    return -1;
+  memcpy(origin, full, n - length);
+  origin[n - length] = 0;
+  if (*origin && origin[strlen(origin) - 1] != '/')
+    return -1;
+  const char *separator = strchr(skin + 7, '/');
+  if (!separator || (size_t)(separator - skin) >= sizeof(hero))
+    return -1;
+  memcpy(hero, skin, (size_t)(separator - skin));
+  hero[separator - skin] = 0;
+  for (int level = 0; level < 3; ++level) {
+    const char *root = level == 2 ? "" : origin;
+    const char *relative = level == 0 ? skin : hero;
+    char directory[512];
+    if (!path_join(directory, sizeof(directory), root, relative) ||
+        !path_join(candidate, sizeof(candidate), directory, "/anim"))
+      return -1;
+    int found = matching_rigs(candidate, file, plan);
+    if (found < 0)
+      return -1; /* Broken local rigs must not silently fall through. */
+    if (found)
+      return 1;
+  }
+  return 0; /* An unrelated PNG in anim/ does not select a body skeleton. */
+}
+#ifdef DD_PATCH_SELFTEST
+static int source_rig(const char *skin, const char *file, const char *full,
+                      char out[512]) {
+  RigPlan plan = {0};
+  if (source_rigs(skin, file, full, &plan) != 1 || !plan.count ||
+      !plan.entries) {
+    free(plan.entries);
+    return 0;
+  }
+  sort_plan(&plan);
+  memcpy(out, plan.entries[0].key + 1, strlen(plan.entries[0].key));
+  *strrchr(out, '/') = 0;
+  free(plan.entries);
+  return 1;
+}
+#endif
+
+static int same_hero(const Route *a, const Route *b) {
+  return a && b && !strcmp(a->hero, b->hero);
+}
+static int same_group(const Route *a, const Route *b) {
+  if (!a || !b)
+    return 0;
+  return same_hero(a, b) && !strcmp(a->group, b->group);
+}
+static const Route *route_for_name(const char *name, const Route *scope) {
+  if (!name || !scope)
+    return NULL;
+  const char *hero_path = strstr(name, "heroes/");
+  if (hero_path && (hero_path == name || hero_path[-1] == '/')) {
+    size_t n = strlen(scope->hero);
+    if (strncmp(hero_path, scope->hero, n) || hero_path[n] != '/')
+      return NULL;
+  }
+  const char *leaf = strrchr(name, '/');
+  leaf = leaf ? leaf + 1 : name;
+  const Route *best = NULL;
+  size_t length = 0;
+  for (size_t i = 0; i < route_count; ++i) {
+    size_t n = strlen(routes[i]->prefix);
+    if (same_hero(scope, routes[i]) && n > length &&
+        !strncmp(leaf, routes[i]->prefix, n)) {
+      best = routes[i];
+      length = n;
+    }
+  }
+  return best;
+}
+static int valid_token(const char *text) {
+  if (!((*text >= 'A' && *text <= 'Z') || (*text >= 'a' && *text <= 'z') ||
+        (*text >= '0' && *text <= '9') || *text == '_'))
+    return 0;
+  for (const char *p = text; *p; ++p)
+    if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+          (*p >= '0' && *p <= '9') || *p == '_' || *p == '.' || *p == '-'))
+      return 0;
+  return 1;
+}
+static int read_routes(FILE *file) {
+  clear_routes();
+  char line[1024];
+  while (fgets(line, sizeof(line), file)) {
+    if (!strchr(line, '\n') && !feof(file))
+      return 0;
+    const char *p = line;
+    while (*p && strchr(" \t\r\n\v\f", *p))
+      ++p;
+    if (!*p || *p == '#')
+      continue;
+    Route route = {0};
+    char extra;
+    if (sscanf(p, "%255s %63s %159s %c", route.skin, route.group, route.prefix,
+               &extra) != 3 ||
+        strncmp(route.skin, "heroes/", 7) || !valid_token(route.group) ||
+        !valid_token(route.prefix))
+      return 0;
+    char *separator = strchr(route.skin + 7, '/');
+    if (!separator || !valid_token(separator + 1))
+      return 0;
+    size_t length = (size_t)(separator - route.skin);
+    memcpy(route.hero, route.skin, length);
+    if (!valid_token(route.hero + 7))
+      return 0;
+    for (size_t i = 0; i < route_count; ++i) {
+      if (!strcmp(routes[i]->skin, route.skin))
+        return 0;
+      if (same_hero(routes[i], &route) &&
+          ((!strcmp(routes[i]->group, route.group) &&
+            strcmp(routes[i]->prefix, route.prefix)) ||
+           (!strcmp(routes[i]->prefix, route.prefix) &&
+            strcmp(routes[i]->group, route.group))))
+        return 0;
+    }
+    if (!append_route(&route))
+      return 0;
+  }
+  return !ferror(file) && route_count > 0;
+}
+
+#endif
