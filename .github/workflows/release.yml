@@ -1,0 +1,166 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Verify Metadata, Style & Tests
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.13.7"
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Sync locked Python environment
+        run: uv sync --locked
+
+      - name: Install Clang toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang clang-format clang-tidy
+
+      - name: Check Python style and formatting
+        run: |
+          uv run --locked ruff check .
+          uv run --locked ruff format --check .
+
+      - name: Check C formatting and static analysis
+        run: |
+          clang-format --dry-run --Werror src/native/common/*.[ch] src/native/linux/*.[ch] src/native/windows/*.[ch] tests/*.c
+          clang-tidy src/native/common/*.c src/native/linux/*.c --warnings-as-errors='*' -- -std=c11 -Wall -Wextra -Werror
+          clang-tidy src/native/common/*.c src/native/linux/*.c --warnings-as-errors='*' -- -std=c11 -Wall -Wextra -Werror -DDD_PATCH_SELFTEST
+          clang-tidy src/native/common/*.c src/native/linux/*.c --warnings-as-errors='*' -- -std=c11 -Wall -Wextra -Werror -DDD_RIG_RUNTIME_TEST
+
+      - name: Verify version and tag parity
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            uv run --locked manage.py verify_release --tag "${{ github.ref_name }}" --require-changelog
+          else
+            uv run --locked manage.py verify_release --require-changelog
+          fi
+
+      - name: Run self-contained regression tests
+        run: uv run --locked manage.py test
+
+  build:
+    name: Build Combined Release Archive
+    needs: verify
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.13.7"
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Sync locked Python environment
+        run: uv sync --locked
+
+      - name: Install Linux compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang
+
+      - name: Cache pinned Windows LLVM-MinGW toolchain
+        id: mingw-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/dd_toolchain/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64
+          key: llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64-55064b60
+
+      - name: Prepare pinned Windows Clang toolchain
+        if: steps.mingw-cache.outputs.cache-hit != 'true'
+        env:
+          TOOLCHAIN_ROOT: ${{ runner.temp }}/dd_toolchain
+        run: |
+          mkdir -p "$TOOLCHAIN_ROOT"
+          curl --fail --location --retry 3 \
+            https://github.com/mstorsjo/llvm-mingw/releases/download/20261020/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64.tar.xz \
+            --output "$TOOLCHAIN_ROOT/toolchain.tar.xz"
+          echo "55064b60b991a1e1e8090b8c2f84e82b22cfe5903d12c159d65064cf5e8ae335  $TOOLCHAIN_ROOT/toolchain.tar.xz" | sha256sum --check -
+          tar -xJf "$TOOLCHAIN_ROOT/toolchain.tar.xz" -C "$TOOLCHAIN_ROOT"
+          rm -f "$TOOLCHAIN_ROOT/toolchain.tar.xz"
+
+      - name: Build combined release and checksums
+        env:
+          DD_WINDOWS_CC: ${{ runner.temp }}/dd_toolchain/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64/bin/x86_64-w64-mingw32-clang
+        run: |
+          uv run --locked manage.py bundle \
+            --windows-cc "$DD_WINDOWS_CC" \
+            --output "$RUNNER_TEMP/release/darkest_dungeon_patches"
+          (cd "$RUNNER_TEMP/release/darkest_dungeon_patches" && sha256sum --check SHA256SUMS)
+          (cd "$RUNNER_TEMP/release" && sha256sum darkest_dungeon_patches.zip > SHA256SUMS.txt && cat SHA256SUMS.txt)
+
+      - name: Upload combined release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: darkest_dungeon_patches
+          path: |
+            ${{ runner.temp }}/release/darkest_dungeon_patches.zip
+            ${{ runner.temp }}/release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: darkest_dungeon_patches
+          path: release
+
+      - name: Extract release notes from CHANGELOG.md
+        shell: bash
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          python3 - "$VER" <<'PY' > release/notes.md
+          import re, sys
+          from pathlib import Path
+          ver = sys.argv[1]
+          text = Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.S | re.M)
+          if m and m.group(1).strip():
+              print(m.group(1).strip())
+          else:
+              print("安装方式、支持范围和验证状态请阅读对应标签的 README.md / README.en.md。")
+          PY
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: release/notes.md
+          generate_release_notes: true
+          files: |
+            release/darkest_dungeon_patches.zip
+            release/SHA256SUMS.txt

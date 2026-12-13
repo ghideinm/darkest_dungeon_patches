@@ -13,7 +13,8 @@ from .paths import DEFAULT_GAME_ROOT, TEST_ROOT
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "action", choices=["check", "windows_check", "windows_build", "bundle", "test"]
+        "action",
+        choices=["check", "windows_check", "windows_build", "bundle", "verify_release", "test"],
     )
     parser.add_argument("--game-root", type=Path, default=DEFAULT_GAME_ROOT)
     parser.add_argument("--windows-cc", help="Windows x64 LLVM-MinGW Clang 编译器路径")
@@ -21,7 +22,19 @@ def main():
         "--windows-proxy", type=Path, help="手动安装用的固定版本 x64 ASI Loader；省略则下载"
     )
     parser.add_argument("--output", type=Path, help="发布包空目录；默认使用系统临时目录")
+    parser.add_argument("--tag", help="待校验的 Git 发布标签，例如 v1.2.3")
+    parser.add_argument(
+        "--require-changelog",
+        action="store_true",
+        help="强制要求 CHANGELOG.md 存在且包含当前版本条目",
+    )
     args = parser.parse_args()
+    if args.action == "verify_release":
+        from .release_metadata import verify
+
+        report = verify(tag=args.tag, require_changelog=args.require_changelog)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        raise SystemExit(0 if report["valid"] else 1)
     if args.action == "test":
         import unittest
 

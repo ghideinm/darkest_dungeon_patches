@@ -42,6 +42,9 @@ def build(
         )
     windows = compile_binaries(root, windows_cc, windows_proxy)
     shutil.copyfile(HERE / "README.md", root / "README.md")
+    if (HERE / "README.en.md").exists():
+        shutil.copyfile(HERE / "README.en.md", root / "README.en.md")
+    shutil.copyfile(HERE / "LICENSE", root / "LICENSE")
     for name in ("cover.png", "preview_icon.png", "project.xml"):
         shutil.copyfile(HERE / "workshop" / name, root / name)
     shutil.copyfile(
@@ -59,14 +62,17 @@ def build(
         "".join(
             hashlib.sha256(path.read_bytes()).hexdigest() + "  " + path.name + "\n"
             for path in files
-        )
+        ),
+        encoding="utf-8",
     )
+    archive_root = root.name if output else "darkest_dungeon_patches"
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
         for path in sorted(root.iterdir()):
-            bundle.write(path, root.name + "/" + path.name)
+            bundle.write(path, archive_root + "/" + path.name)
     return {
         "directory": str(root),
         "archive": str(archive),
+        "archive_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
         "files": [path.name for path in sorted(root.iterdir())],
         "windows_library": windows["library"],
         "game_files_required": False,

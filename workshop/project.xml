@@ -7,7 +7,7 @@
   <ModDataPath>./</ModDataPath>
   <Title>暗黑地牢引擎补丁 | Darkest Dungeon Patches</Title>
   <Language>schinese</Language>
-  <UpdateDetails>v1.2.2：修复原生回退状态；兼容 DLL 加载器延迟加载后的画布重建；修复城镇未加载角色本体时的换肤，以及同名皮肤的头像来源串用。</UpdateDetails>
+  <UpdateDetails>v1.2.3：换肤循环自动跳过不可用条目；支持原生回退角色显式换肤恢复与预览 idle 动画校验；完善 MIT 开源协议、双语文档与发布校验。</UpdateDetails>
   <Visibility>public</Visibility>
   <UploadMode>direct_upload</UploadMode>
   <VersionMajor>1</VersionMajor>
@@ -64,7 +64,7 @@ manual_winmm.zip 供下面的手动方式使用。改用 DLL Mod Loader 时，�
 [b]Linux：[/b]正常退出游戏，恢复原来的 Steam 启动选项，移除本补丁的环境变量和两个 SO 路径，之后可删除这两个 SO。
 
 [h1]下载、源码与反馈[/h1]
-[url=https://github.com/ghideinm/darkest_dungeon_patches/releases/tag/v1.2.2]v1.2.2 发布包[/url]
+[url=https://github.com/ghideinm/darkest_dungeon_patches/releases/tag/v1.2.3]v1.2.3 发布包[/url]
 [url=https://space.bilibili.com/398692528][img]https://static.hdslb.com/images/favicon.png[/img][/url] [url=https://space.bilibili.com/398692528]作者 B站主页[/url]
 [url=https://github.com/ghideinm/darkest_dungeon_patches][img]https://github.githubassets.com/favicons/favicon.png[/img][/url] [url=https://github.com/ghideinm/darkest_dungeon_patches]GitHub 项目、源码与问题反馈[/url]
 

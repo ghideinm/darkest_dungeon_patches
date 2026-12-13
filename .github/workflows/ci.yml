@@ -1,0 +1,142 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-check:
+    name: Lint, Format, Tidy & Linux Tests
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.13.7"
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Sync locked Python environment
+        run: uv sync --locked
+
+      - name: Install Clang toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang clang-format clang-tidy
+
+      - name: Check Python style and formatting
+        run: |
+          uv run --locked ruff check .
+          uv run --locked ruff format --check .
+
+      - name: Check C formatting (LLVM style)
+        run: clang-format --dry-run --Werror src/native/common/*.[ch] src/native/linux/*.[ch] src/native/windows/*.[ch] tests/*.c
+
+      - name: Run clang-tidy static analysis
+        run: |
+          clang-tidy src/native/common/*.c src/native/linux/*.c --warnings-as-errors='*' -- -std=c11 -Wall -Wextra -Werror
+          clang-tidy src/native/common/*.c src/native/linux/*.c --warnings-as-errors='*' -- -std=c11 -Wall -Wextra -Werror -DDD_PATCH_SELFTEST
+          clang-tidy src/native/common/*.c src/native/linux/*.c --warnings-as-errors='*' -- -std=c11 -Wall -Wextra -Werror -DDD_RIG_RUNTIME_TEST
+
+      - name: Verify release metadata consistency
+        run: uv run --locked manage.py verify_release
+
+      - name: Run self-contained Linux regression tests
+        run: uv run --locked manage.py test
+
+  windows-cross-check:
+    name: Windows x64 Cross-Compile & Wine Tests
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.13.7"
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Sync locked Python environment
+        run: uv sync --locked
+
+      - name: Install host Clang and Wine64
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang wine64
+
+      - name: Cache pinned Windows LLVM-MinGW toolchain
+        id: mingw-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/dd_toolchain/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64
+          key: llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64-55064b60
+
+      - name: Download pinned Windows Clang toolchain
+        if: steps.mingw-cache.outputs.cache-hit != 'true'
+        env:
+          TOOLCHAIN_ROOT: ${{ runner.temp }}/dd_toolchain
+        run: |
+          mkdir -p "$TOOLCHAIN_ROOT"
+          curl --fail --location --retry 3 \
+            https://github.com/mstorsjo/llvm-mingw/releases/download/20261020/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64.tar.xz \
+            --output "$TOOLCHAIN_ROOT/toolchain.tar.xz"
+          echo "55064b60b991a1e1e8090b8c2f84e82b22cfe5903d12c159d65064cf5e8ae335  $TOOLCHAIN_ROOT/toolchain.tar.xz" | sha256sum --check -
+          tar -xJf "$TOOLCHAIN_ROOT/toolchain.tar.xz" -C "$TOOLCHAIN_ROOT"
+          rm -f "$TOOLCHAIN_ROOT/toolchain.tar.xz"
+
+      - name: Export Windows toolchain environment
+        run: |
+          echo "DD_WINDOWS_CC=${{ runner.temp }}/dd_toolchain/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64/bin/x86_64-w64-mingw32-clang" >> "$GITHUB_ENV"
+          echo "DD_WINDOWS_RUNNER=wine64" >> "$GITHUB_ENV"
+          echo "WINEPREFIX=${{ runner.temp }}/wineprefix" >> "$GITHUB_ENV"
+          echo "WINEDEBUG=-all" >> "$GITHUB_ENV"
+          echo "WINEDLLOVERRIDES=mscoree,mshtml=d;winemenubuilder.exe=d" >> "$GITHUB_ENV"
+
+      - name: Verify Windows DLL compiles with -Werror
+        run: |
+          "$DD_WINDOWS_CC" -std=c11 -O2 -Wall -Wextra -Werror \
+            -Wl,--no-insert-timestamp -I src/native/windows \
+            -shared src/native/common/skin_rig_patch.c -lm \
+            -o "${{ runner.temp }}/dd_engine_patch.dll"
+
+      - name: Run full regression suite including Windows fixtures
+        run: uv run --locked manage.py test
+
+  commitlint:
+    name: Commitlint
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install commitlint dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Validate PR commits
+        run: pnpm exec commitlint --from "${{ github.event.pull_request.base.sha }}" --to "${{ github.event.pull_request.head.sha }}" --verbose
