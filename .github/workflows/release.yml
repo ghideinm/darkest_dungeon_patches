@@ -31,10 +31,10 @@ jobs:
       - name: Sync locked Python environment
         run: uv sync --locked
 
-      - name: Install Clang toolchain
+      - name: Install Clang compiler
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang clang-tidy
+          sudo apt-get install -y --no-install-recommends clang
 
       - name: Check Python style and formatting
         run: |
@@ -44,9 +44,9 @@ jobs:
       - name: Check C formatting and static analysis
         run: |
           uvx clang-format==23.1.5 --dry-run --Werror src/native/common/*.[ch] src/native/linux/*.[ch] src/native/windows/*.[ch] tests/*.c
-          clang-tidy src/native/common/*.c src/native/linux/*.c --warnings-as-errors='*' -- -std=c11 -Wall -Wextra -Werror
-          clang-tidy src/native/common/*.c src/native/linux/*.c --warnings-as-errors='*' -- -std=c11 -Wall -Wextra -Werror -DDD_PATCH_SELFTEST
-          clang-tidy src/native/common/*.c src/native/linux/*.c --warnings-as-errors='*' -- -std=c11 -Wall -Wextra -Werror -DDD_RIG_RUNTIME_TEST
+          uvx clang-tidy==23.1.6 src/native/common/*.c src/native/linux/*.c --warnings-as-errors='*' -- -std=c11 -Wall -Wextra -Werror
+          uvx clang-tidy==23.1.6 src/native/common/*.c src/native/linux/*.c --warnings-as-errors='*' -- -std=c11 -Wall -Wextra -Werror -DDD_PATCH_SELFTEST
+          uvx clang-tidy==23.1.6 src/native/common/*.c src/native/linux/*.c --warnings-as-errors='*' -- -std=c11 -Wall -Wextra -Werror -DDD_RIG_RUNTIME_TEST
 
       - name: Verify version and tag parity
         run: |
