@@ -10,13 +10,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [1.2.3] - 2026-12-13
 
 ### Added
-- Root MIT [LICENSE](LICENSE), bilingual [README.en.md](README.en.md), [CHANGELOG.md](CHANGELOG.md), [CONTRIBUTING.md](CONTRIBUTING.md), `.editorconfig`, `.gitattributes`, and GitHub Issue/PR templates.
+- Root MIT `LICENSE`, bilingual `README.en.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `.editorconfig`, `.gitattributes`, and GitHub Issue/PR templates.
 - Single-source-of-truth release metadata verification (`manage.py verify_release`) checking `pyproject.toml`, `package.json`, `workshop/project.xml`, `CHANGELOG.md`, and release tags, plus bundle layout regression tests.
 - Split GitHub Actions `ci.yml` and `release.yml` workflows adding `clang-format`, `clang-tidy`, PR `commitlint`, cached LLVM-MinGW Windows DLL cross-compilation, Wine64 execution of Windows native fixtures, and external `SHA256SUMS.txt` on GitHub Releases.
 
 ### Changed
 - Split the 2,252-line `skin_rig_patch.c` into cohesive pure-C11 modules (`native_layout.h`, `rig_route_map.h`, `skin_catalog.h`, `rig_discovery.h`, `skin_rig_linux.h`), unified the duplicated Linux/Windows `change_colour` and `start_animation` state machines, and replaced scattered magic offsets and raw OpenGL hex constants with named registries.
-- Reorganized [README.md](README.md) with a unified Shields.io badge bar, clear player/developer layering, and collapsible advanced diagnostics; bundled `LICENSE` and `README.en.md` into `darkest_dungeon_patches.zip`.
+- Reorganized `README.md` with a unified Shields.io badge bar, clear player/developer layering, and collapsible advanced diagnostics; bundled `LICENSE` and `README.en.md` into `darkest_dungeon_patches.zip`.
 - Expanded Ruff lint rules, included `tests/*.c` in `clang-format` checks, added `-DDD_RIG_RUNTIME_TEST` and high-signal `bugprone-*` checks to `clang-tidy`, and hardened `.husky` hooks to run regressions before commit.
 
 ### Fixed

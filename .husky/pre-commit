@@ -1,6 +1,8 @@
 #!/usr/bin/env sh
 set -e
 
+export PATH="$HOME/.local/share/pnpm/bin:$HOME/.local/bin:$PATH"
+
 if command -v pnpm >/dev/null 2>&1; then
   PNPM_CMD="pnpm"
 elif [ -x "$HOME/.local/share/pnpm/bin/pnpm" ]; then
