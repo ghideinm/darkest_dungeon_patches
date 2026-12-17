@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      publish_steam:
+        description: "Publish built bundle to Steam Workshop (requires steam-workshop environment approval)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -141,19 +146,29 @@ jobs:
           path: release
 
       - name: Extract release notes from CHANGELOG.md
+        env:
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
         shell: bash
         run: |
-          VER="${GITHUB_REF_NAME#v}"
-          python3 - "$VER" <<'PY' > release/notes.md
+          VER="${TAG#v}"
+          python3 - "$VER" "$REPO" "$TAG" <<'PY' > release/notes.md
           import re, sys
           from pathlib import Path
-          ver = sys.argv[1]
+          ver, repo, tag = sys.argv[1:4]
           text = Path("CHANGELOG.md").read_text(encoding="utf-8")
           m = re.search(rf"^## \[{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.S | re.M)
-          if m and m.group(1).strip():
-              print(m.group(1).strip())
-          else:
-              print("安装方式、支持范围和验证状态请阅读对应标签的 README.md / README.en.md。")
+          body = (
+              m.group(1).strip()
+              if m and m.group(1).strip()
+              else "安装方式、支持范围和验证状态请阅读对应标签的 README.md / README.en.md。"
+          )
+          body = re.sub(
+              r"\[([^\]]+)\]\((?!https?://|mailto:|#)([^)]+)\)",
+              lambda match: f"[{match.group(1)}](https://github.com/{repo}/blob/{tag}/{match.group(2).lstrip('./')})",
+              body,
+          )
+          print(body)
           PY
 
       - name: Publish GitHub Release
@@ -164,3 +179,102 @@ jobs:
           files: |
             release/darkest_dungeon_patches.zip
             release/SHA256SUMS.txt
+
+  publish-steam:
+    name: Publish Steam Workshop
+    needs: [build, publish]
+    if: >-
+      always() &&
+      needs.build.result == 'success' &&
+      needs.publish.result != 'failure' &&
+      needs.publish.result != 'cancelled' &&
+      (
+        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+        (github.event_name == 'workflow_dispatch' && inputs.publish_steam == true)
+      )
+    runs-on: ubuntu-24.04
+    environment: steam-workshop
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up uv and Python
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          version: "0.13.7"
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Sync locked Python environment
+        run: uv sync --locked
+
+      - name: Validate Steam Workshop secrets
+        env:
+          STEAM_USERNAME: ${{ secrets.STEAM_USERNAME }}
+          STEAM_CONFIG_VDF: ${{ secrets.STEAM_CONFIG_VDF }}
+        run: |
+          if [ -z "$STEAM_USERNAME" ] || [ -z "$STEAM_CONFIG_VDF" ]; then
+            echo "::error::Missing STEAM_USERNAME or STEAM_CONFIG_VDF in the steam-workshop GitHub environment."
+            exit 1
+          fi
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: darkest_dungeon_patches
+          path: release
+
+      - name: Install SteamCMD runtime
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            lib32gcc-s1 lib32stdc++6 ca-certificates curl unzip
+          mkdir -p "${{ runner.temp }}/steamcmd"
+          curl --fail --location --retry 3 \
+            https://steamcdn-a.akamaihd.net/client/installer/steamcmd_linux.tar.gz \
+            | tar -xzf - -C "${{ runner.temp }}/steamcmd"
+
+      - name: Stage bundle and render workshop VDF
+        run: |
+          rm -rf "${{ runner.temp }}/workshop_stage"
+          unzip -q release/darkest_dungeon_patches.zip -d "${{ runner.temp }}/workshop_stage"
+          uv run --locked manage.py render_workshop_vdf \
+            --content-folder "${{ runner.temp }}/workshop_stage/darkest_dungeon_patches" \
+            --output "${{ runner.temp }}/workshop_item.vdf"
+
+      - name: Restore Steam Guard session config.vdf
+        env:
+          STEAM_CONFIG_VDF: ${{ secrets.STEAM_CONFIG_VDF }}
+        run: |
+          umask 077
+          for cfg_dir in \
+            "$HOME/.local/share/Steam/config" \
+            "$HOME/.steam/steam/config" \
+            "${{ runner.temp }}/steamcmd/config"; do
+            mkdir -p "$cfg_dir"
+            printf '%s' "$STEAM_CONFIG_VDF" | base64 --decode > "$cfg_dir/config.vdf"
+            chmod 600 "$cfg_dir/config.vdf"
+          done
+
+      - name: Upload to Steam Workshop
+        env:
+          STEAM_USERNAME: ${{ secrets.STEAM_USERNAME }}
+        run: |
+          set -o pipefail
+          "${{ runner.temp }}/steamcmd/steamcmd.sh" \
+            +login "$STEAM_USERNAME" \
+            +workshop_build_item "${{ runner.temp }}/workshop_item.vdf" \
+            +quit | tee "${{ runner.temp }}/steamcmd.log"
+          grep -q "Success\." "${{ runner.temp }}/steamcmd.log"
+
+      - name: Scrub restored Steam session files
+        if: always()
+        run: |
+          rm -f \
+            "$HOME/.local/share/Steam/config/config.vdf" \
+            "$HOME/.steam/steam/config/config.vdf" \
+            "${{ runner.temp }}/steamcmd/config/config.vdf"

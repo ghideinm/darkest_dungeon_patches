@@ -80,3 +80,4 @@ uv run --locked manage.py windows_check --game-root /path/to/DarkestDungeon
    uv run --locked manage.py test
    ```
 3. Merge to `main`, create an annotated tag `vX.Y.Z`, and push. GitHub Actions `.github/workflows/release.yml` automatically validates tag/metadata parity, builds the combined Linux + Windows archive, generates `SHA256SUMS.txt`, and publishes the GitHub Release.
+4. After the GitHub Release is published, the `publish-steam` job pauses at the `steam-workshop` GitHub Environment gate for manual reviewer confirmation. Once approved, it generates a temporary VDF via `uv run --locked manage.py render_workshop_vdf` and uploads the staged bundle using `STEAM_USERNAME` and `STEAM_CONFIG_VDF` configured in that environment.

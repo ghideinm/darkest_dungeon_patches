@@ -7,28 +7,59 @@ import json
 from pathlib import Path
 
 from .linux_port import build_library, validate
-from .paths import DEFAULT_GAME_ROOT, TEST_ROOT
+from .paths import DEFAULT_GAME_ROOT, PATCH_ROOT, TEST_ROOT
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
-        choices=["check", "windows_check", "windows_build", "bundle", "verify_release", "test"],
+        choices=[
+            "check",
+            "windows_check",
+            "windows_build",
+            "bundle",
+            "verify_release",
+            "render_workshop_vdf",
+            "test",
+        ],
     )
     parser.add_argument("--game-root", type=Path, default=DEFAULT_GAME_ROOT)
     parser.add_argument("--windows-cc", help="Windows x64 LLVM-MinGW Clang 编译器路径")
     parser.add_argument(
         "--windows-proxy", type=Path, help="手动安装用的固定版本 x64 ASI Loader；省略则下载"
     )
-    parser.add_argument("--output", type=Path, help="发布包空目录；默认使用系统临时目录")
+    parser.add_argument("--output", type=Path, help="输出路径（发布包空目录或生成的 VDF 文件）")
     parser.add_argument("--tag", help="待校验的 Git 发布标签，例如 v1.2.3")
     parser.add_argument(
         "--require-changelog",
         action="store_true",
         help="强制要求 CHANGELOG.md 存在且包含当前版本条目",
     )
+    parser.add_argument("--content-folder", type=Path, help="Steam 工坊上传内容目录")
+    parser.add_argument(
+        "--project-xml",
+        type=Path,
+        default=PATCH_ROOT / "workshop/project.xml",
+        help="Steam 工坊元数据 XML 路径",
+    )
+    parser.add_argument("--preview-file", type=Path, help="覆盖工坊预览图路径")
+    parser.add_argument("--changenote", help="覆盖工坊更新说明（默认读取 UpdateDetails）")
     args = parser.parse_args()
+    if args.action == "render_workshop_vdf":
+        if not args.content_folder or not args.output:
+            parser.error("render_workshop_vdf requires --content-folder and --output")
+        from .workshop_vdf import write_vdf
+
+        result = write_vdf(
+            output=args.output,
+            content_folder=args.content_folder,
+            project_xml=args.project_xml,
+            preview_file=args.preview_file,
+            changenote=args.changenote,
+        )
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return
     if args.action == "verify_release":
         from .release_metadata import verify
 
