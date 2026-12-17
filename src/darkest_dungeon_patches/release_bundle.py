@@ -14,6 +14,18 @@ from .paths import COMMON_NATIVE, LINUX_NATIVE, PATCH_ROOT
 from .windows_port import compile_binaries
 
 HERE = PATCH_ROOT
+FIXED_ZIP_TIME = (2026, 1, 1, 0, 0, 0)
+
+
+def _write_deterministic_zip(archive_path: Path, entries: list[tuple[Path, str]]) -> None:
+    """Write zip entries with fixed timestamps and POSIX permissions."""
+    with zipfile.ZipFile(archive_path, "w", zipfile.ZIP_DEFLATED) as bundle:
+        for path, arcname in entries:
+            info = zipfile.ZipInfo(arcname, date_time=FIXED_ZIP_TIME)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            mode = 0o755 if path.suffix == ".so" else 0o644
+            info.external_attr = mode << 16
+            bundle.writestr(info, path.read_bytes())
 
 
 def build(
@@ -50,9 +62,10 @@ def build(
     )
     # DLL Mod Loader recursively scans Mod directories. Keep the optional WinMM
     # proxy inside an archive so it cannot be mistaken for another Mod DLL.
-    with zipfile.ZipFile(root / "manual_winmm.zip", "w", zipfile.ZIP_DEFLATED) as manual:
-        for name in ("winmm.dll", "winmm.ini"):
-            manual.write(root / name, name)
+    _write_deterministic_zip(
+        root / "manual_winmm.zip",
+        [(root / name, name) for name in ("winmm.dll", "winmm.ini")],
+    )
     for name in ("winmm.dll", "winmm.ini"):
         (root / name).unlink()
     files = sorted(path for path in root.iterdir() if path.is_file())
@@ -64,9 +77,10 @@ def build(
         encoding="utf-8",
     )
     archive_root = root.name if output else "darkest_dungeon_patches"
-    with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as bundle:
-        for path in sorted(root.iterdir()):
-            bundle.write(path, archive_root + "/" + path.name)
+    _write_deterministic_zip(
+        archive,
+        [(path, archive_root + "/" + path.name) for path in sorted(root.iterdir())],
+    )
     return {
         "directory": str(root),
         "archive": str(archive),

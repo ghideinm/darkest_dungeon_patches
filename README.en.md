@@ -141,6 +141,35 @@ log_file=dd_engine_patch.log
 
 ---
 
+## Project Structure
+
+```text
+darkest_dungeon_patches/
+├── .clang-format                 # C11 formatting rules (LLVM default style)
+├── .clang-tidy                   # Clang static analysis & high-signal bugprone checks
+├── .editorconfig                 # Cross-editor encoding & indentation rules
+├── .gitattributes                # Cross-platform LF normalization
+├── .github/                      # CI, Release workflows, and Issue/PR templates
+├── .husky/                       # Git hooks (pre-commit + commit-msg)
+├── CHANGELOG.md                  # Release history (Keep a Changelog)
+├── CONTRIBUTING.md               # Contributor setup, testing & release guide
+├── LICENSE                       # MIT License
+├── licenses/                     # Third-party license texts (Ultimate ASI Loader)
+├── manage.py                     # Unified dev, check, test & packaging entry point
+├── pyproject.toml / uv.lock      # Canonical Python version, Ruff rules & lockfile
+├── scripts/                      # Default INI templates (dd_engine_patch.ini / winmm.ini)
+├── src/
+│   ├── darkest_dungeon_patches/  # Offline signature validation, build, SSOT & bundling tools
+│   └── native/
+│       ├── common/               # Signature scan, config parser, ABI layout, routing & shared hooks
+│       ├── linux/                # Linux x86-64 ELF mapping, buffer, canvas & skin hook primitives
+│       └── windows/              # Windows x64 PE mapping, suspended patching, delayed canvas & pool fixes
+├── tests/                        # Self-contained unit & integration tests (no game install needed)
+└── workshop/                     # Steam Workshop cover artwork, preview icon & project.xml metadata
+```
+
+---
+
 ## Building, Checking & Testing
 
 All builds, static checks, and self-contained tests run **without any local game installation**:

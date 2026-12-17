@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 import zipfile
@@ -123,3 +124,43 @@ class ReleaseBundleLayoutTest(unittest.TestCase):
 
             with zipfile.ZipFile(output / "manual_winmm.zip") as manual:
                 self.assertEqual(set(manual.namelist()), {"winmm.dll", "winmm.ini"})
+
+    def test_bundle_is_byte_identical_across_mtimes(self):
+        def build_once(directory: Path, mtime: int) -> tuple[str, str]:
+            output = directory / "darkest_dungeon_patches"
+
+            def fake_run(cmd, check=False):
+                out_path = Path(cmd[cmd.index("-o") + 1])
+                out_path.write_bytes(b"fake-elf-" + out_path.name.encode())
+                os.utime(out_path, (mtime, mtime))
+
+            def fake_windows(target: Path, compiler=None, proxy=None):
+                for name, data in (
+                    ("dd_engine_patch.dll", b"fake-dll"),
+                    ("dd_engine_patch.ini", b"[memory]\r\n"),
+                    ("winmm.dll", b"fake-winmm"),
+                    ("winmm.ini", b"[GlobalSets]\r\n"),
+                ):
+                    file_path = target / name
+                    file_path.write_bytes(data)
+                    os.utime(file_path, (mtime, mtime))
+                return {"library": str(target / "dd_engine_patch.dll")}
+
+            with (
+                patch.object(release_bundle.subprocess, "run", side_effect=fake_run),
+                patch.object(release_bundle, "compile_binaries", side_effect=fake_windows),
+                patch.object(release_bundle.shutil, "which", return_value="/usr/bin/clang"),
+            ):
+                result = release_bundle.build(output=output)
+
+            manual_sha = hashlib.sha256((output / "manual_winmm.zip").read_bytes()).hexdigest()
+            return str(result["archive_sha256"]), manual_sha
+
+        with (
+            tempfile.TemporaryDirectory(prefix="dd-bundle-det1-") as dir1,
+            tempfile.TemporaryDirectory(prefix="dd-bundle-det2-") as dir2,
+        ):
+            sha1, manual1 = build_once(Path(dir1), 1700000000)
+            sha2, manual2 = build_once(Path(dir2), 1800000000)
+            self.assertEqual(sha1, sha2)
+            self.assertEqual(manual1, manual2)
