@@ -70,3 +70,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Initial cross-platform release with Linux x86-64 (`LD_PRELOAD`) and experimental Windows x64 engine patches: expanded resource read buffers, native-resolution canvas, and unique-signature-based runtime skin skeleton routing.
+
+[Unreleased]: https://github.com/ghideinm/darkest_dungeon_patches/compare/v1.2.3...HEAD
+[1.2.3]: https://github.com/ghideinm/darkest_dungeon_patches/compare/v1.2.2...v1.2.3
+[1.2.2]: https://github.com/ghideinm/darkest_dungeon_patches/compare/v1.2.1...v1.2.2
+[1.2.1]: https://github.com/ghideinm/darkest_dungeon_patches/compare/v1.2.0...v1.2.1
+[1.2.0]: https://github.com/ghideinm/darkest_dungeon_patches/compare/v1.1.1...v1.2.0
+[1.1.1]: https://github.com/ghideinm/darkest_dungeon_patches/compare/v1.1.0...v1.1.1
+[1.1.0]: https://github.com/ghideinm/darkest_dungeon_patches/compare/v1.0.0...v1.1.0
+[1.0.0]: https://github.com/ghideinm/darkest_dungeon_patches/releases/tag/v1.0.0

@@ -1,19 +1,19 @@
-name: Bug Report
-description: Report a bug, compatibility issue, or crash in Darkest Dungeon Patches
+name: Bug Report / 问题反馈
+description: Report a bug, compatibility issue, or crash / 报告 Bug、兼容性问题或崩溃
 title: "[Bug]: "
 labels: ["bug"]
 body:
   - type: input
     id: patch_version
     attributes:
-      label: Patch Version
+      label: Patch Version / 补丁版本
       placeholder: e.g. v1.2.3
     validations:
       required: true
   - type: dropdown
     id: platform
     attributes:
-      label: Operating System / Platform
+      label: Operating System & Client / 系统与游戏版本
       options:
         - Windows x64 (Steam)
         - Windows x64 (Non-Steam / _windowsnosteam)
@@ -24,7 +24,7 @@ body:
   - type: dropdown
     id: loader
     attributes:
-      label: Loading Method
+      label: Loading Method / 加载方式
       options:
         - Windows - Darkest Dungeon DLL Mod Loader
         - Windows - Manual WinMM Proxy (winmm.dll)
@@ -34,13 +34,13 @@ body:
   - type: textarea
     id: description
     attributes:
-      label: What happened?
-      description: Describe the issue, active mods (if skin-related), and clear steps to reproduce.
+      label: What happened? / 问题描述与复现步骤
+      description: Describe the issue, active mods (if skin-related), and clear steps to reproduce. / 请描述问题现象、涉及的皮肤/角色 Mod 以及复现步骤。
     validations:
       required: true
   - type: textarea
     id: logs
     attributes:
-      label: Diagnostic Log (dd_engine_patch.log)
-      description: Enable file logging (`log_to_file=1` in INI on Windows, `DD_LOG_TO_FILE=1` on Linux) and paste the relevant excerpt.
+      label: Diagnostic Log / 诊断日志 (dd_engine_patch.log)
+      description: Enable file logging (`log_to_file=1` in INI on Windows, `DD_LOG_TO_FILE=1` on Linux) and paste the relevant excerpt. / 请在配置中开启文件日志后粘贴相关日志片段。
       render: text

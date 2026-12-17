@@ -40,7 +40,7 @@ uv run --locked manage.py test
 
 ### Running Optional Windows Native Fixtures Locally
 
-When `DD_WINDOWS_CC` and `DD_WINDOWS_RUNNER` are unset, the 12 Windows native fixture tests are skipped locally (they run automatically in GitHub Actions `windows-cross-check`). To run all tests locally on Linux:
+When `DD_WINDOWS_CC` and `DD_WINDOWS_RUNNER` are unset, the Windows native fixture tests are skipped locally (they run automatically in GitHub Actions `windows-cross-check`). To run all tests locally on Linux:
 
 ```bash
 DD_WINDOWS_CC=/path/to/x86_64-w64-mingw32-clang \
@@ -81,3 +81,24 @@ uv run --locked manage.py windows_check --game-root /path/to/DarkestDungeon
    ```
 3. Merge to `main`, create an annotated tag `vX.Y.Z`, and push. GitHub Actions `.github/workflows/release.yml` automatically validates tag/metadata parity, builds the combined Linux + Windows archive, generates `SHA256SUMS.txt`, and publishes the GitHub Release.
 4. After the GitHub Release is published, the `publish-steam` job pauses at the `steam-workshop` GitHub Environment gate for manual reviewer confirmation. Once approved, it generates a temporary VDF via `uv run --locked manage.py render_workshop_vdf` and uploads the staged bundle using `STEAM_USERNAME` and `STEAM_CONFIG_VDF` configured in that environment.
+
+You can preview the generated VDF locally against any unpacked bundle directory:
+
+```bash
+uv run --locked manage.py render_workshop_vdf \
+  --content-folder /tmp/dd-bundle/darkest_dungeon_patches \
+  --output /tmp/workshop_item.vdf
+```
+
+### Refreshing Expired SteamCMD Credentials
+
+If `STEAM_CONFIG_VDF` expires (e.g., password change or token revocation), refresh it in an isolated `HOME` so your desktop Steam client config stays untouched:
+
+```bash
+mkdir -p /tmp/steamcmd_home
+HOME=/tmp/steamcmd_home steamcmd +login <steam_username> +quit
+HOME=/tmp/steamcmd_home steamcmd +login <steam_username> +quit   # verify passwordless login
+CFG="$(find /tmp/steamcmd_home -name config.vdf | head -n 1)"
+base64 -w0 "$CFG" | gh secret set STEAM_CONFIG_VDF --env steam-workshop
+rm -rf /tmp/steamcmd_home
+```

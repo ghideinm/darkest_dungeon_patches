@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 安装说明与常见问题 (README & FAQ)
+    url: https://github.com/ghideinm/darkest_dungeon_patches#常见问题faq
+    about: 提交问题前先排查安装路径、Proton 关闭状态或默认原版皮肤隐藏设置（hide_vanilla_skins）。
+  - name: Steam Workshop / Steam 创意工坊页面
+    url: https://steamcommunity.com/sharedfiles/filedetails/?id=3834562187
+    about: 订阅或查看 Steam 创意工坊条目页。
