@@ -3,7 +3,7 @@
   <!-- 上传前将 ModDataPath 设为发布包解压目录的 Windows 实际路径；不要指向整个仓库。 -->
   <!-- PublishedFileId 对应现有工坊条目，后续更新时保留，避免重复创建。 -->
   <PreviewIconFile>preview_icon.png</PreviewIconFile>
-  <ItemDescriptionShort>32 MiB 资源读取、原生分辨率画布、按皮肤 Mod 来源动态加载骨架。Windows 支持 DLL 加载器，Linux 使用预加载。</ItemDescriptionShort>
+  <ItemDescriptionShort>解决大体积皮肤 Mod 闪退与原版/DLC 皮肤冲突：默认 32 MiB 读取缓冲、原生 2K/4K 清晰画布、按 Mod 来源动态加载骨架与小头像。</ItemDescriptionShort>
   <ModDataPath>./</ModDataPath>
   <Title>暗黑地牢引擎补丁 | Darkest Dungeon Patches</Title>
   <Language>schinese</Language>
@@ -17,59 +17,62 @@
     <Tags>Utilities</Tags>
     <Tags>Gameplay Tweaks</Tags>
   </Tags>
-  <ItemDescription>[h1]暗黑地牢引擎补丁[/h1]
-为《暗黑地牢》原生 Linux x86-64 与 Windows x64 提供三项引擎补丁：
+  <ItemDescription>[h1]这个补丁解决什么问题？[/h1]
+为《暗黑地牢》Windows x64 与原生 Linux x86-64 客户端提供三项内存级引擎补丁（仅运行时生效，不改写磁盘上的游戏程序）：
 [list]
-[*]资源读取缓冲扩大至 32 MiB，支持较大的 Mod 资源。
-[*]原生分辨率画布，改善高分辨率下的人物显示。
-[*]根据当前皮肤的实际 Mod 来源加载骨架，区分不同来源的同名骨架。
+[*][b]突破大体积资源读取上限[/b]：默认将单文件读取缓冲扩至 32 MiB（Windows 原版 16 MiB / Linux 原版 6 MiB），最高可配至 2047 MiB，减少高清或大型皮肤 Mod 的读取崩溃与贴图崩坏。
+[*][b]原生分辨率清晰画布[/b]：解除 1920×1080 渲染上限，按显示器物理分辨率输出高清角色与场景，同时保留 1080p 逻辑 UI 布局。
+[*][b]按实际 Mod 来源动态路由骨架与小头像[/b]：不同 Mod 中的同名皮肤、骨架与花名册头像互不串用；遇到损坏皮肤自动跳过；[b]有 Mod 皮肤的职业默认自动隐藏原版与官方 DLC 皮肤[/b]（可在配置中关闭）。
 [/list]
-[b]这是引擎补丁，不包含封面中展示的皮肤资源。所需皮肤 Mod 请另外安装并启用。[/b]
+[b]注意：本条目只包含引擎补丁，不包含封面展示的皮肤资源；所需角色或皮肤 Mod 请另外订阅并启用。[/b]
 
-[h1]安装一次，以后正常启动[/h1]
-[b]Windows 需先安装 DLL Mod Loader 或手动代理；Linux 需设置预加载。在存档中勾选本条目不会直接加载 DLL 或 SO。[/b]
+[h1]安装指南（装一次即可，以后直接从 Steam 启动）[/h1]
+[b]在游戏内 Mod 列表中勾选本条目不会自动加载 DLL 或 SO！[/b]请按下方对应平台完成一次性配置。
 
-[h2]Windows x64[/h2]
-两种方式任选其一。详细步骤及配置项见随包 README.md。
+[h2]Windows x64 — 方式一：DLL Mod Loader（推荐）[/h2]
+1. 正常退出游戏，从 [url=https://github.com/InuiDame/Darkest-Dungeon-DLL-Mod-Loader/releases/tag/0.2]Darkest Dungeon DLL Mod Loader 发布页[/url] 下载并运行 [code]DDModLoader_Setup.exe[/code]（已实机验证 0.2 版），目标选游戏根目录（包含 [code]_windows[/code] 或 [code]_windowsnosteam[/code] 的目录）。
+2. 订阅本条目，或从发布包取出 [code]dd_engine_patch.dll[/code] 与 [code]dd_engine_patch.ini[/code] 放入游戏根目录 [code]mods/dd_engine_patch/[/code]（工坊目录位于 [code]steamapps/workshop/content/262060/3834562187[/code]；两处只保留一份启用副本）。
+3. 打开 [code]DDModLoaderGUI.exe[/code]，按路径找到并勾选 [code]dd_engine_patch.dll[/code]，点击保存。
+4. 直接从 Steam 启动游戏即可。不要解压同目录下的 [code]manual_winmm.zip[/code]，避免被加载器误扫成另一个 Mod DLL。
 
-[b]从旧版 Windows 补丁迁移：先卸载旧加载方式[/b]
-1. 正常退出游戏。打开游戏安装目录，检查以前安装过补丁的 _windows/win64 和 _windowsnosteam/win64（Darkest.exe 所在目录）。
-2. 将其中旧的 dd_engine_patch.dll、dd_engine_patch.asi 移出游戏、mods 和工坊目录，避免再次被扫描加载。保留自己修改过的 dd_engine_patch.ini，迁移后可放到新版 DLL 同级继续使用。
-3. 如果 winmm.dll、winmm.ini 是以前仅为本补丁放入的，一并移出上述 EXE 目录。若其他 Mod 共用这个代理，则保留代理和配置，只移除 winmm.ini 的 LoadExtraPlugins 中指向本补丁 DLL／ASI 的项目，保留其他项目；旧 dd_engine_patch.asi 也要移出，避免被自动加载。
-4. 若用过更早的自有 Steam 启动器，先撤销该启动器为本补丁设置的 Steam 启动选项，恢复原有启动设置，再移除旧启动器。仅取消工坊订阅不会删除以前手动复制的文件。
+[h2]Windows x64 — 方式二：手动 WinMM 代理（备选）[/h2]
+若不使用 DLL Mod Loader，先正常退出游戏，从 [code]manual_winmm.zip[/code] 解压出 [code]winmm.dll[/code] 与 [code]winmm.ini[/code]，连同 [code]dd_engine_patch.dll[/code]、[code]dd_engine_patch.ini[/code] 共 4 个文件复制到实际使用的 [code]_windows/win64/[/code]（或 [code]_windowsnosteam/win64/[/code]）目录下，与 [code]Darkest.exe[/code] 同级即可。目录中已有其他 Mod 的 [code]winmm.dll[/code] 时请勿覆盖，建议改用方式一。
 
-[b]方式一：使用 Darkest Dungeon DLL Mod Loader（本次已验证 0.2 版）[/b]
-1. 从 [url=https://github.com/InuiDame/Darkest-Dungeon-DLL-Mod-Loader/releases/tag/0.2]加载器 0.2 发布页[/url] 下载 DDModLoader_Setup.exe，运行安装程序。确认目标是游戏根目录（包含 _windows 或 _windowsnosteam 的目录），而非 win64 或工坊目录。
-2. 订阅或更新本条目，在 Steam 安装目录的 steamapps/workshop/content/262060 中找到本条目对应的编号目录，确认其中有 dd_engine_patch.dll 和 dd_engine_patch.ini。也可从发布包取出这两个文件，放到游戏根目录 mods/dd_engine_patch 中；选择一种位置即可。
-3. 打开游戏根目录的 DDModLoaderGUI.exe，或桌面的加载器配置工具快捷方式。若未识别游戏，点击“选择游戏目录”指定上述根目录，再刷新列表。
-4. 按完整路径找到本补丁的 dd_engine_patch.dll，勾选后点击“保存”。若 mods 与工坊中都有副本，只启用其中一份。保留的自定义 dd_engine_patch.ini 应与这份 DLL 放在同一目录。
-5. 点击“从 Steam 启动”，或直接从 Steam 正常启动游戏。加载器会随游戏自动加载补丁，配置保存后无需每次单独打开配置工具。支持延迟加载后的画布重建、城镇人物与小头像换肤；修改补丁配置后需重启游戏。
+[h2]常用配置（dd_engine_patch.ini）[/h2]
+Windows 端默认开启全部三项功能，直接编辑与 [code]dd_engine_patch.dll[/code] 同级的 [code]dd_engine_patch.ini[/code]（请保存为 UTF-8，且注释必须独占一行以 [code];[/code] 开头）：
+[list]
+[*][b]原版/DLC 皮肤被隐藏了怎么办？[/b]默认为 [code]hide_vanilla_skins=1[/code]（仅在职业存在 Mod 皮肤时隐藏原版及官方 DLC 皮肤）；改为 [code]hide_vanilla_skins=0[/code] 即可全部保留。
+[*][b]调大资源缓冲[/b]：修改 [code]resource_buffer_mib=32[/code]（允许范围 [code]16–2047[/code]）。
+[*][b]开启排错日志[/b]：设置 [code]log_to_file=1[/code]，日志默认写入同目录下的 [code]dd_engine_patch.log[/code]。
+[/list]
+完整参数与环境变量兼容说明见随包 [code]README.md[/code]。
 
-manual_winmm.zip 供下面的手动方式使用。改用 DLL Mod Loader 时，旧 WinMM 路线应按上面的迁移步骤停用，保证本补丁只加载一次。新加载器安装的 dbghelp.dll 属于其自动加载入口，迁移时保留。
+[h2]Linux x86-64（原生客户端）[/h2]
+1. 使用原生 Linux 客户端，在 Steam 兼容性设置中关闭强制 Proton。
+2. 将工坊目录中的 [code]libdd_resource_loading_patch.so[/code] 与 [code]libdd_skin_rig_patch.so[/code] 复制到路径不含空格和冒号的固定目录。
+3. 按随包 [code]README.md[/code] 的 Linux 指南，在 Steam 启动选项中配置 [code]LD_PRELOAD[/code] 与 [code]DD_*[/code] 环境变量，之后直接从 Steam 启动。
 
-[b]方式二：手动安装[/b]
-正常退出游戏，先从 manual_winmm.zip 解压出 winmm.dll 和 winmm.ini，再将它们与 dd_engine_patch.dll、dd_engine_patch.ini 一起复制到实际使用的 _windows/win64 或 _windowsnosteam/win64 中，与 Darkest.exe 同级。本包 winmm.ini 已包含 LoadExtraPlugins=dd_engine_patch.dll，之后直接从 Steam 或原 EXE 启动。使用方式一时不要解压此代理 ZIP。
+[h1]卸载与旧版迁移[/h1]
+[b]卸载：[/b]正常退出游戏。DLL Mod Loader 方式在 [code]DDModLoaderGUI.exe[/code] 中取消勾选 [code]dd_engine_patch.dll[/code] 并保存（或移出 [code]mods/dd_engine_patch/[/code]）；手动 WinMM 方式删除放入 [code]win64/[/code] 的文件（若与其他 Mod 共用代理，仅从 [code]winmm.ini[/code] 的 [code]LoadExtraPlugins[/code] 移除 [code]dd_engine_patch.dll[/code]）；Linux 移除 Steam 启动选项中的本补丁变量与两个 [code].so[/code] 路径即可。仅取消订阅不会删除手动复制的副本。
 
-本项目不再提供安装或启动 EXE；已有其他 Mod 的 winmm.dll 时不要直接覆盖。旧版文件的清理及启动选项恢复见上面的迁移步骤。
-
-[h2]Linux x86-64[/h2]
-1. 使用原生 Linux 游戏，关闭强制 Proton。
-2. 将下载目录里的 libdd_resource_loading_patch.so 和 libdd_skin_rig_patch.so 复制到固定目录。
-3. 按随包 README.md 的 Linux 安装步骤，在 Steam 启动选项中填写 LD_PRELOAD 和补丁环境变量。以后直接从 Steam 启动。
-
-手动复制的补丁需要自行卸载；取消订阅不会删除这些副本。更新时退出游戏，替换所选方式下的 DLL 或 SO，保留自行修改的 dd_engine_patch.ini。
-
-[h1]卸载[/h1]
-[b]Windows：[/b]正常退出游戏。DLL Mod Loader 方式在配置工具里取消勾选本补丁的 DLL 并保存；手动放入 mods/dd_engine_patch 的文件可在保留自定义 INI 后移出扫描目录。旧 WinMM／ASI 手动方式按上面的“先卸载旧加载方式”步骤清理；共用代理时保留其他 Mod 的文件和配置。加载器本身及其他 DLL Mod 可以继续使用。
-[b]Linux：[/b]正常退出游戏，恢复原来的 Steam 启动选项，移除本补丁的环境变量和两个 SO 路径，之后可删除这两个 SO。
+[b]从旧版 Windows 补丁迁移：[/b]改用方式一前，请退出游戏并清理旧版 [code]dd_engine_patch.asi[/code]、旧 [code]win64/[/code] 下的副本与仅属本补丁的 [code]winmm.dll[/code]/[code]winmm.ini[/code]，恢复曾经由旧启动器修改过的 Steam 启动选项（[code]DDModLoader[/code] 安装的 [code]dbghelp.dll[/code] 保留）；自己修改过的 [code]dd_engine_patch.ini[/code] 可保留放到新版 DLL 同级。
 
 [h1]下载、源码与反馈[/h1]
-[url=https://github.com/ghideinm/darkest_dungeon_patches/releases/tag/v1.2.3]v1.2.3 发布包[/url]
+[url=https://github.com/ghideinm/darkest_dungeon_patches/releases/tag/v1.2.3]v1.2.3 发布包（GitHub Releases）[/url]
 [url=https://space.bilibili.com/398692528][img]https://static.hdslb.com/images/favicon.png[/img][/url] [url=https://space.bilibili.com/398692528]作者 B站主页[/url]
-[url=https://github.com/ghideinm/darkest_dungeon_patches][img]https://github.githubassets.com/favicons/favicon.png[/img][/url] [url=https://github.com/ghideinm/darkest_dungeon_patches]GitHub 项目、源码与问题反馈[/url]
+[url=https://github.com/ghideinm/darkest_dungeon_patches][img]https://github.githubassets.com/favicons/favicon.png[/img][/url] [url=https://github.com/ghideinm/darkest_dungeon_patches]GitHub 项目、源码与 Bug 反馈[/url]
 
-实验版本。本次 Linux 与 Windows 改动已通过自包含回归测试；Windows 的 DLL Mod Loader 0.2 延迟加载、画布重建及人物与头像换肤已实机验证。游戏更新后会继续尝试按唯一特征定位，指令不兼容时跳过补丁。Windows 初始化检查失败时保留未修改的游戏代码。
+补丁运行时按唯一指令特征定位并在改写前校验原指令，不依赖版本号或 EXE 哈希；若未来游戏更新导致特征不兼容，将记录原因并安全跳过或回退至未修改游戏。
 
-本补丁并非 Red Hook Studios 的官方产品或官方修改，Red Hook Studios Inc. 不对使用本补丁产生的更改或损害负责。《Darkest Dungeon》及其标志为 Red Hook Studios Inc. 的商标，游戏内容版权归 Red Hook Studios Inc. 所有。</ItemDescription>
+本补丁并非 Red Hook Studios 的官方产品或官方修改，Red Hook Studios Inc. 不对使用本补丁产生的更改或损害负责。《Darkest Dungeon》及其标志为 Red Hook Studios Inc. 的商标，游戏内容版权归 Red Hook Studios Inc. 所有。
+
+[h1]English Summary[/h1]
+Pure-C11 engine patches for *Darkest Dungeon* (Windows x64 &amp; Native Linux x86-64): configurable resource buffers (32 MiB default), native-resolution render canvas with 1080p logical UI, and per-mod dynamic skin skeleton/portrait routing (auto-hides vanilla/DLC palettes for modded classes by default; set [code]hide_vanilla_skins=0[/code] in [code]dd_engine_patch.ini[/code] to restore).
+[list]
+[*][b]Engine patch only[/b]: no skin assets included. Subscribing or checking this item in-game alone will NOT load the DLL/SO.
+[*][b]Windows[/b]: use [url=https://github.com/InuiDame/Darkest-Dungeon-DLL-Mod-Loader/releases/tag/0.2]Darkest Dungeon DLL Mod Loader[/url] to enable [code]dd_engine_patch.dll[/code] (keep [code]manual_winmm.zip[/code] zipped), or extract [code]manual_winmm.zip[/code] next to [code]Darkest.exe[/code].
+[*][b]Linux[/b]: use the native Linux build (disable forced Proton) and set [code]LD_PRELOAD[/code] + [code]DD_*[/code] in Steam Launch Options.
+[*][b]Full English Guide[/b]: see [code]README.en.md[/code] inside the download or on GitHub.
+[/list]</ItemDescription>
   <PublishedFileId>3834562187</PublishedFileId>
 </project>

@@ -11,6 +11,8 @@
 《暗黑地牢（Darkest Dungeon）》Steam 原生 **Linux x86-64** 与 **Windows x64** 纯 C11 引擎补丁——提供**可配置资源读取缓冲（默认 32 MiB）**、**原生分辨率画布**与**按皮肤实际 Mod 来源动态路由骨架/头像**。不修改游戏磁盘程序，不按游戏版本号或 EXE 哈希锁死，运行时校验唯一指令特征，配置一次后直接从 Steam 启动即可。
 
 > **说明**：本补丁只包含引擎级补丁，不包含任何皮肤资源；所需角色或皮肤 Mod 请自行订阅安装并启用。
+>
+> 快速跳转：[Windows 安装](#windows-x64) · [Linux 安装](#linux-原生-x86-64) · [参数配置](#参数配置) · [常见问题](#常见问题faq) · [开发者指南](#开发者构建检查与测试)
 
 ---
 
@@ -29,28 +31,7 @@
 
 ## 玩家安装指南
 
-从 [GitHub Releases](https://github.com/ghideinm/darkest_dungeon_patches/releases) 下载最新 `darkest_dungeon_patches.zip` 并解压（可选用同页 `SHA256SUMS.txt` 校验压缩包完整性）。无需安装 Python 或编译器。
-
-### Linux（原生 x86-64）
-
-请使用原生 Linux 游戏客户端，在 Steam 兼容性设置中**关闭**强制 Proton。
-
-1. 将发布包中的 `libdd_resource_loading_patch.so` 和 `libdd_skin_rig_patch.so` 放到同一个固定目录，例如：
-   ```text
-   /home/<你的用户名>/.local/share/darkest_dungeon_patches/
-   ```
-   > 路径不能包含空白字符或冒号（`:`）。
-2. 打开 **Steam →《暗黑地牢》→ 属性 → 通用 → 启动选项**，填写以下一整行（将 `user` 替换为实际用户名）：
-   ```text
-   env DD_LOADBUFFER_PATCH=1 DD_NATIVE_RENDER=1 DD_RIG_RUNTIME=1 LD_PRELOAD=/home/user/.local/share/darkest_dungeon_patches/libdd_resource_loading_patch.so:/home/user/.local/share/darkest_dungeon_patches/libdd_skin_rig_patch.so %command%
-   ```
-3. 直接从 Steam 启动游戏即可。
-   - 若已有其他游戏启动参数，请保留在 `%command%` 之后；
-   - 若已有其他 `LD_PRELOAD` 库，合并到同一个 `LD_PRELOAD` 变量中，以冒号 `:` 分隔。
-
-> **更新**：正常退出游戏，覆盖替换原位置的两个 `.so` 文件即可。
-
----
+从 [GitHub Releases](https://github.com/ghideinm/darkest_dungeon_patches/releases) 下载最新 `darkest_dungeon_patches.zip` 并解压（可选用同页 `SHA256SUMS.txt` 校验压缩包完整性），也可直接在 [Steam 创意工坊](https://steamcommunity.com/sharedfiles/filedetails/?id=3834562187) 订阅获取相同文件（注意：**仅在工坊订阅或游戏内勾选本条目不会自动加载 DLL / SO**，仍须按下方完成一次性安装）。无需安装 Python 或编译器。
 
 ### Windows（x64）
 
@@ -59,7 +40,7 @@
 #### 方式一：Darkest Dungeon DLL Mod Loader（推荐）
 
 1. 正常退出游戏，按 [Darkest Dungeon DLL Mod Loader](https://github.com/InuiDame/Darkest-Dungeon-DLL-Mod-Loader) 的说明安装加载器（已实机验证 0.2 版）。
-2. 在游戏根目录新建 `mods/dd_engine_patch/` 文件夹，放入 `dd_engine_patch.dll` 和 `dd_engine_patch.ini`（该加载器也支持直接扫描创意工坊目录；同一补丁只保留一份启用的副本）。
+2. 在游戏根目录新建 `mods/dd_engine_patch/` 文件夹，放入 `dd_engine_patch.dll` 和 `dd_engine_patch.ini`（若使用创意工坊，加载器也可直接扫描 `steamapps/workshop/content/262060/3834562187`；同一补丁只保留一份启用的副本）。
 3. 打开加载器配置工具，勾选 `dd_engine_patch.dll` 并保存，随后正常从 Steam 启动游戏。
 
 > 此方式使用加载器自带的 `dbghelp.dll`，**无需解压 `manual_winmm.zip`**。`manual_winmm.zip` 打包隔离正是为了避免被加载器误扫成另一个 Mod DLL。
@@ -88,24 +69,28 @@
 
 ---
 
+### Linux（原生 x86-64）
+
+请使用原生 Linux 游戏客户端，在 Steam 兼容性设置中**关闭**强制 Proton。
+
+1. 将发布包中的 `libdd_resource_loading_patch.so` 和 `libdd_skin_rig_patch.so` 放到同一个固定目录，例如：
+   ```text
+   /home/<你的用户名>/.local/share/darkest_dungeon_patches/
+   ```
+   > 路径不能包含空白字符或冒号（`:`）。
+2. 打开 **Steam →《暗黑地牢》→ 属性 → 通用 → 启动选项**，填写以下一整行（将 `user` 替换为实际用户名）：
+   ```text
+   env DD_LOADBUFFER_PATCH=1 DD_NATIVE_RENDER=1 DD_RIG_RUNTIME=1 LD_PRELOAD=/home/user/.local/share/darkest_dungeon_patches/libdd_resource_loading_patch.so:/home/user/.local/share/darkest_dungeon_patches/libdd_skin_rig_patch.so %command%
+   ```
+3. 直接从 Steam 启动游戏即可。
+   - 若已有其他游戏启动参数，请保留在 `%command%` 之后；
+   - 若已有其他 `LD_PRELOAD` 库，合并到同一个 `LD_PRELOAD` 变量中，以冒号 `:` 分隔。
+
+> **更新**：正常退出游戏，覆盖替换原位置的两个 `.so` 文件即可。
+
+---
+
 ## 参数配置
-
-### Linux：环境变量
-
-Linux 端只读取启动环境变量（不读取 INI 文件，`DD_PATCH_CONFIG` 不生效）。上面安装示例通过显式设置 `=1` 开启全部三项功能；**不显式设置时，三个功能开关的裸默认值均为 `0`**。修改参数后需重启游戏。
-
-| 环境变量 | 默认值 | 说明 |
-| :--- | :--- | :--- |
-| `DD_LOADBUFFER_PATCH` | `0` | 设为 `1` 开启资源读取缓冲补丁 |
-| `DD_NATIVE_RENDER` | `0` | 设为 `1` 开启原生分辨率画布（依赖 `DD_LOADBUFFER_PATCH=1`） |
-| `DD_RIG_RUNTIME` | `0` | 设为 `1` 开启按 Mod 来源动态骨架、头像路由与皮肤遮掩 |
-| `DD_RESOURCE_BUFFER_MIB` | `32` | 单个资源缓冲大小（MiB），允许范围 `6–2047` |
-| `DD_CACHE_INITIAL_CAPACITY` | `16` | 皮肤路由与职业目录缓存初始容量，超出后自动翻倍扩容 |
-| `DD_HIDE_VANILLA_SKINS` | `1` | `1`：有 Mod 皮肤的职业自动跳过原版及官方 DLC 皮肤；`0`：关闭遮掩 |
-| `DD_LOG_TO_FILE` | `0` | 设为 `1` 将补丁诊断日志追加写入文件并实时刷新 |
-| `DD_LOG_FILE` | `dd_engine_patch.log` | 日志输出路径；相对路径以游戏当前工作目录为准（父目录须已存在） |
-
-示例：在安装步骤的 Steam 启动选项中添加 `DD_RESOURCE_BUFFER_MIB=64 DD_HIDE_VANILLA_SKINS=1 DD_LOG_TO_FILE=1 DD_LOG_FILE=/home/user/dd_patch.log`。
 
 ### Windows：`dd_engine_patch.ini`
 
@@ -133,6 +118,23 @@ log_file=dd_engine_patch.log
 | `hide_vanilla_skins` | `1` | `1`：有 Mod 皮肤时隐藏同职业原版/官方 DLC 皮肤；`0`：保留全部 |
 | `log_to_file` | `0` | `1`：同时将补丁诊断日志追加落盘并及时刷新 |
 | `log_file` | `dd_engine_patch.log` | 日志路径；相对路径以 INI 所在目录为准，支持 UTF-8 绝对路径 |
+
+### Linux：环境变量
+
+Linux 端只读取启动环境变量（不读取 INI 文件，`DD_PATCH_CONFIG` 不生效）。上面安装示例通过显式设置 `=1` 开启全部三项功能；**不显式设置时，三个功能开关的裸默认值均为 `0`**。修改参数后需重启游戏。
+
+| 环境变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `DD_LOADBUFFER_PATCH` | `0` | 设为 `1` 开启资源读取缓冲补丁 |
+| `DD_NATIVE_RENDER` | `0` | 设为 `1` 开启原生分辨率画布（依赖 `DD_LOADBUFFER_PATCH=1`） |
+| `DD_RIG_RUNTIME` | `0` | 设为 `1` 开启按 Mod 来源动态骨架、头像路由与皮肤遮掩 |
+| `DD_RESOURCE_BUFFER_MIB` | `32` | 单个资源缓冲大小（MiB），允许范围 `6–2047` |
+| `DD_CACHE_INITIAL_CAPACITY` | `16` | 皮肤路由与职业目录缓存初始容量，超出后自动翻倍扩容 |
+| `DD_HIDE_VANILLA_SKINS` | `1` | `1`：有 Mod 皮肤的职业自动跳过原版及官方 DLC 皮肤；`0`：关闭遮掩 |
+| `DD_LOG_TO_FILE` | `0` | 设为 `1` 将补丁诊断日志追加写入文件并实时刷新 |
+| `DD_LOG_FILE` | `dd_engine_patch.log` | 日志输出路径；相对路径以游戏当前工作目录为准（父目录须已存在） |
+
+示例：在安装步骤的 Steam 启动选项中添加 `DD_RESOURCE_BUFFER_MIB=64 DD_HIDE_VANILLA_SKINS=1 DD_LOG_TO_FILE=1 DD_LOG_FILE=/home/user/dd_patch.log`。
 
 <details>
 <summary>高级机制、旧参数兼容与诊断事件说明（点击展开）</summary>
@@ -163,14 +165,16 @@ log_file=dd_engine_patch.log
 
 ### 常见问题（FAQ）
 
+- **装完补丁后，部分职业的原版 / 官方 DLC 皮肤不见了？**
+  - 这是默认开启的遮掩策略（`hide_vanilla_skins=1` / `DD_HIDE_VANILLA_SKINS=1`）：当某个职业已经安装了 Mod 皮肤时，自动隐藏同职业的原版及官方 DLC 皮肤（无 Mod 皮肤的职业保持原样）。如需同时保留原版与 Mod 皮肤，在 `dd_engine_patch.ini` 中改为 `hide_vanilla_skins=0`（Linux 设置 `DD_HIDE_VANILLA_SKINS=0`）并重启游戏即可。
 - **游戏更新后补丁会直接报错或崩溃吗？**
   - 不会。补丁不按版本号或整份 EXE 哈希拦截，而是按唯一指令特征定位并在改写前校验原指令；若特征不兼容，会记录跳过原因并保留未修改的原始游戏。
+- **Windows 启动后补丁未生效？**
+  - 确认游戏使用的是 `_windows/win64` 或 `_windowsnosteam/win64` 下的 x64 EXE；仅把 `dd_engine_patch.dll` 复制到 EXE 旁（或仅在 Steam 创意工坊订阅/游戏内勾选）不会自动加载，必须通过方式一（勾选保存）或方式二（4 个文件齐全且 `winmm.ini` 包含 `LoadExtraPlugins=dd_engine_patch.dll`）加载。
 - **Linux 启动后补丁未生效？**
   - 检查是否在 Steam 中关闭了强制 Proton、`.so` 绝对路径是否不含空格/冒号、以及 `DD_LOADBUFFER_PATCH=1` / `DD_NATIVE_RENDER=1` / `DD_RIG_RUNTIME=1` 是否均已填写。
-- **Windows 启动后补丁未生效？**
-  - 确认游戏使用的是 `_windows/win64` 或 `_windowsnosteam/win64` 下的 x64 EXE；仅把 `dd_engine_patch.dll` 复制到 EXE 旁不会自动加载，必须通过方式一（勾选保存）或方式二（4 个文件齐全且 `winmm.ini` 包含 `LoadExtraPlugins=dd_engine_patch.dll`）加载。
 - **如何提交有效的 Bug 反馈？**
-  - 开启文件日志（Linux：`DD_LOG_TO_FILE=1`；Windows：INI 中 `log_to_file=1`），使用 GitHub [Bug Report 表单](https://github.com/ghideinm/darkest_dungeon_patches/issues/new/choose) 附上操作系统、补丁版本、加载方式、复现步骤和诊断日志即可。
+  - 开启文件日志（Windows：INI 中 `log_to_file=1`；Linux：`DD_LOG_TO_FILE=1`），使用 GitHub [Bug Report 表单](https://github.com/ghideinm/darkest_dungeon_patches/issues/new/choose) 附上操作系统、补丁版本、加载方式、复现步骤和诊断日志即可。
 
 ---
 
@@ -221,7 +225,7 @@ pnpm check
 # 校验版本号与发布元数据一致性（SSOT）
 uv run --locked manage.py verify_release
 
-# 运行自包含回归测试套件（约 8 秒）
+# 运行自包含回归测试套件
 uv run --locked manage.py test
 
 # 构建跨平台合并发布包（需提供 LLVM-MinGW x64 Clang）
