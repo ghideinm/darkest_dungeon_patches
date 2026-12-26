@@ -1,7 +1,9 @@
 name: Bug Report / 问题反馈
 description: Report a bug, compatibility issue, or crash / 报告 Bug、兼容性问题或崩溃
 title: "[Bug]: "
+type: "Bug"
 labels: ["bug"]
+assignees: ["ghideinm"]
 body:
   - type: input
     id: patch_version
