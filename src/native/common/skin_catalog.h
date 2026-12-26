@@ -5,10 +5,13 @@
  * machine. Included by skin_rig_patch.c under !DD_PATCH_SELFTEST. */
 typedef struct {
   char raw[256], skin[256], origin[512];
+  char portrait_key[256];
+  int portrait_state; /* 0: unresolved, 1: resolved key, -1: absent/invalid */
 } SkinSource;
 typedef struct {
   void *klass;
   uint64_t signature;
+  char game_root[4096];
   size_t count;
   SkinSource *entries;
 } SkinCatalog;
@@ -241,7 +244,7 @@ static int build_catalog(SkinCatalog *catalog, void *klass, void *device,
   }
   return valid;
 }
-static const SkinCatalog *source_catalog(void *klass) {
+static SkinCatalog *source_catalog(void *klass) {
   unsigned count = colour_count(klass);
   void *device = data_device();
   if (!count || !device)
@@ -293,53 +296,59 @@ static const SkinCatalog *source_catalog(void *klass) {
   for (size_t i = 0; i < catalog_count; ++i)
     if (catalogs[i]->klass == klass && catalogs[i]->signature == signature)
       return catalogs[i];
-  SkinCatalog catalog = {klass, signature, 0,
-                         calloc(count, sizeof(SkinSource))};
-  if (!catalog.entries) {
+  SkinCatalog *owned = calloc(1, sizeof(*owned));
+  if (!owned) {
     dprintf(2, "DD_RIG_PALETTE_CATALOG_REFUSED class=%p reason=allocation\n",
             klass);
     return NULL;
   }
-  int valid =
-      build_catalog(&catalog, klass, device, count, roots, hero, directory,
-                    pattern, root_path, preserve_palette_sources);
+  owned->entries = calloc(count, sizeof(SkinSource));
+  if (!owned->entries) {
+    dprintf(2, "DD_RIG_PALETTE_CATALOG_REFUSED class=%p reason=allocation\n",
+            klass);
+    free(owned);
+    return NULL;
+  }
+  owned->klass = klass;
+  owned->signature = signature;
+  if (!dd_copy(owned->game_root, sizeof(owned->game_root), root_path))
+    owned->game_root[0] = 0;
+  int valid = build_catalog(owned, klass, device, count, roots, hero, directory,
+                            pattern, root_path, preserve_palette_sources);
   if (!valid && preserve_palette_sources) {
-    valid = build_catalog(&catalog, klass, device, count, roots, hero,
-                          directory, pattern, root_path, 0);
+    valid = build_catalog(owned, klass, device, count, roots, hero, directory,
+                          pattern, root_path, 0);
     if (valid)
       dprintf(2, "DD_RIG_PALETTE_CATALOG_MERGED class=%p entries=%zu\n", klass,
-              catalog.count);
+              owned->count);
   }
   if (!valid) {
     dprintf(2, "DD_RIG_PALETTE_CATALOG_REFUSED class=%p native=%u found=%zu\n",
-            klass, count, catalog.count);
-    free(catalog.entries);
+            klass, count, owned->count);
+    free(owned->entries);
+    free(owned);
     return NULL;
   }
-  resolve_overridden_official_entries(&catalog, klass, device, roots, hero,
+  resolve_overridden_official_entries(owned, klass, device, roots, hero,
                                       root_path);
-  for (size_t i = 0; i < catalog.count; ++i)
+  for (size_t i = 0; i < owned->count; ++i)
     dprintf(2, "DD_RIG_PALETTE_ENTRY class=%p index=%zu skin=%s source=%s\n",
-            klass, i, catalog.entries[i].skin,
-            *catalog.entries[i].origin ? catalog.entries[i].origin : "base");
+            klass, i, owned->entries[i].skin,
+            *owned->entries[i].origin ? owned->entries[i].origin : "base");
   if (catalog_count == SIZE_MAX) {
-    free(catalog.entries);
+    free(owned->entries);
+    free(owned);
     return NULL;
   }
   SkinCatalog **grown =
       grow_array(catalogs, &catalog_capacity, catalog_count + 1,
                  sizeof(*catalogs), dd_config.cache_initial_capacity);
   if (!grown) {
-    free(catalog.entries);
+    free(owned->entries);
+    free(owned);
     return NULL;
   }
   catalogs = grown;
-  SkinCatalog *owned = malloc(sizeof(*owned));
-  if (!owned) {
-    free(catalog.entries);
-    return NULL;
-  }
-  *owned = catalog;
   catalogs[catalog_count++] = owned;
   return owned;
 }
@@ -362,19 +371,19 @@ static int visible_catalog_colour(const SkinCatalog *catalog, int requested,
 }
 static int masked_catalog_colour(void *actor, const SkinCatalog *catalog,
                                  int requested) {
-  if (!dd_config.hide_vanilla_skins)
+  if (!dd_config.hide_vanilla_skins || !*catalog->game_root)
     return requested;
-  char game_root[4096];
-  if (!getcwd(game_root, sizeof(game_root)))
-    return requested;
-  int selected = visible_catalog_colour(
-      catalog, requested, int_at(actor, DD_ACTOR_COLOUR_OFFSET), game_root);
+  int selected = visible_catalog_colour(catalog, requested,
+                                        int_at(actor, DD_ACTOR_COLOUR_OFFSET),
+                                        catalog->game_root);
   if (selected != requested)
     dprintf(2, "DD_RIG_COLOUR_MASKED actor=%p requested=%d selected=%d\n",
             actor, requested, selected);
   return selected;
 }
-static int skin_colour(void *actor, int requested) {
+static int skin_colour(void *actor, int requested, SkinCatalog **out_catalog) {
+  if (out_catalog)
+    *out_catalog = NULL;
   /* Keep cycling independent of masking. Preserve negative native sentinel
    * values, but normalize a caller's last+1 before resolving its skeleton. */
   unsigned count = colour_count(actor_class(actor));
@@ -387,7 +396,9 @@ static int skin_colour(void *actor, int requested) {
   }
   if (!runtime_enabled || !dd_config.hide_vanilla_skins)
     return requested;
-  const SkinCatalog *catalog = source_catalog(actor_class(actor));
+  SkinCatalog *catalog = source_catalog(actor_class(actor));
+  if (out_catalog)
+    *out_catalog = catalog;
   return catalog ? masked_catalog_colour(actor, catalog, requested) : requested;
 }
 static int runtime_actor(void *actor) {
@@ -399,6 +410,7 @@ static int runtime_actor(void *actor) {
 }
 typedef struct {
   void *actor;
+  SkinCatalog *catalog;
   unsigned count, remaining;
   int colour, first, direction;
 } SkinCycle;
@@ -414,7 +426,7 @@ static SkinCycle begin_skin_cycle(void *actor, int requested) {
       cycle.direction = -1;
     cycle.count = cycle.remaining = count;
   }
-  cycle.colour = cycle.first = skin_colour(actor, requested);
+  cycle.colour = cycle.first = skin_colour(actor, requested, &cycle.catalog);
   return cycle;
 }
 /* A failed candidate must not trap the next button click on the same index.
@@ -432,12 +444,13 @@ static int skip_skin(SkinCycle *cycle, const char *reason) {
             ? (cycle->colour ? cycle->colour - 1 : (int)cycle->count - 1)
             : ((unsigned)cycle->colour + 1 == cycle->count ? 0
                                                            : cycle->colour + 1);
-    const SkinCatalog *catalog = dd_config.hide_vanilla_skins
-                                     ? source_catalog(actor_class(cycle->actor))
-                                     : NULL;
-    char game_root[4096];
-    if (catalog && getcwd(game_root, sizeof(game_root)))
-      next = visible_catalog_colour(catalog, next, cycle->colour, game_root);
+    if (dd_config.hide_vanilla_skins) {
+      if (!cycle->catalog)
+        cycle->catalog = source_catalog(actor_class(cycle->actor));
+      if (cycle->catalog && *cycle->catalog->game_root)
+        next = visible_catalog_colour(cycle->catalog, next, cycle->colour,
+                                      cycle->catalog->game_root);
+    }
     if (next != cycle->first) {
       cycle->colour = next;
       return 1;

@@ -41,7 +41,8 @@ static int disk_texture(char out[512], const char *origin,
   return S_ISREG(info.st_mode) && info.st_size > 0 ? 1 : -1;
 }
 static int pinned_texture(char out[512], const char *origin,
-                          const char *request, DdGameRoot *game_root) {
+                          const char *request, const char *known_root,
+                          DdGameRoot *lazy_root) {
   int found = *origin ? disk_texture(out, origin, request) : 0;
   if (found)
     return found;
@@ -52,7 +53,7 @@ static int pinned_texture(char out[512], const char *origin,
   /* Official DLC augments the baseline. Other user Mods must not supply
    * missing textures for a different, independently selected skin entry. */
   if (count) {
-    const char *cwd = cached_game_root(game_root);
+    const char *cwd = known_root ? known_root : cached_game_root(lazy_root);
     for (unsigned i = count; i-- > 0;) {
       const char *root = alternate_root(device, i);
       if (!root || !memchr(root, 0, 512))
@@ -90,15 +91,23 @@ static int record_palette(RigPlan *plan, const char *key, const char *actual) {
 /* A class present in the base game or official DLC retains its existing skin
  * isolation. Only a class supplied by user Mods needs a mounted Mod baseline.
  */
-static int mod_class(const char *hero, void *device, unsigned roots) {
+static int mod_class(const char *hero, void *device, unsigned roots,
+                     const char *known_root) {
   struct stat info;
   if (!stat(hero, &info))
     return S_ISDIR(info.st_mode) ? 0 : -1;
   if (errno != ENOENT)
     return -1;
-  char cwd[4096];
-  if (!getcwd(cwd, sizeof(cwd)))
-    return -1;
+  char cwd_buf[4096];
+  const char *cwd = known_root;
+  if (cwd) {
+    if (!*cwd)
+      return -1;
+  } else {
+    if (!getcwd(cwd_buf, sizeof(cwd_buf)))
+      return -1;
+    cwd = cwd_buf;
+  }
   for (unsigned i = 0; i < roots; ++i) {
     const char *root = alternate_root(device, i);
     char path[1024];
@@ -350,10 +359,21 @@ static const Route *runtime_route(const char *skin, const char *origin,
   size_t hero_length = (size_t)(separator - skin);
   memcpy(hero, skin, hero_length);
   hero[hero_length] = 0;
+  /* Fast path: reuse a previously resolved route matching the live catalog
+   * signature so repeated panel opens and colour clicks avoid all disk I/O. */
+  if (catalog && origin) {
+    for (size_t i = 0; i < route_count; ++i)
+      if (routes[i]->plan && routes[i]->has_catalog_signature &&
+          routes[i]->catalog_signature == catalog->signature &&
+          !strcmp(routes[i]->skin, skin) && !strcmp(routes[i]->origin, origin))
+        return routes[i];
+  }
+  const char *known_root = catalog ? catalog->game_root : NULL;
   if (origin && *origin) {
     void *device = alternate_count ? data_device() : NULL;
     unsigned roots = device ? alternate_count(device) : 0;
-    int custom = roots == UINT_MAX ? -1 : mod_class(hero, device, roots);
+    int custom =
+        roots == UINT_MAX ? -1 : mod_class(hero, device, roots, known_root);
     if (custom < 0)
       return NULL;
     if (custom) {
@@ -377,7 +397,7 @@ static const Route *runtime_route(const char *skin, const char *origin,
     valid = append_palette_files(&files, origin, palette) &&
             append_palette_files(&files, "", palette) && roots != UINT_MAX;
     if (valid && roots) {
-      const char *cwd = cached_game_root(&game_root);
+      const char *cwd = known_root ? known_root : cached_game_root(&game_root);
       for (unsigned i = roots; valid && i-- > 0;) {
         const char *root = alternate_root(device, i);
         if (!root || !memchr(root, 0, 512)) {
@@ -392,6 +412,7 @@ static const Route *runtime_route(const char *skin, const char *origin,
   size_t count = 0;
   valid = valid && file_match_count(&files, &count) && count > 0;
   void *storage = *(void **)(native_address(DD_STORAGE));
+  RigDirCache dir_cache = {0};
   for (size_t i = 0; valid && i < count; ++i) {
     char request[512], actual[512] = {0};
     RigPlan candidates = {0};
@@ -404,7 +425,8 @@ static const Route *runtime_route(const char *skin, const char *origin,
     char pinned[512], explicit_key[513];
     const char *lookup = request;
     if (origin) {
-      if (pinned_texture(pinned, origin, request, &game_root) != 1 ||
+      if (pinned_texture(pinned, origin, request, known_root, &game_root) !=
+              1 ||
           snprintf(explicit_key, sizeof(explicit_key), ">%s", pinned) >=
               (int)sizeof(explicit_key)) {
         valid = 0;
@@ -416,11 +438,11 @@ static const Route *runtime_route(const char *skin, const char *origin,
       valid = 0;
       break;
     }
-    int found = source_rigs(skin, file, actual, &candidates);
+    int found = source_rigs_cached(&dir_cache, skin, file, actual, &candidates);
     if (!found && origin && roots) {
       /* Official DLC heroes and DLC-added actions keep baseline rigs under
        * their official dlc/ root rather than the base heroes/ directory. */
-      const char *cwd = cached_game_root(&game_root);
+      const char *cwd = known_root ? known_root : cached_game_root(&game_root);
       for (unsigned r = roots; !found && r-- > 0;) {
         const char *dlc = alternate_root(device, r);
         if (!dlc || !memchr(dlc, 0, 512)) {
@@ -435,7 +457,7 @@ static const Route *runtime_route(const char *skin, const char *origin,
           found = -1;
           break;
         }
-        found = matching_rigs(dlc_anim, file, &candidates);
+        found = matching_rigs_cached(&dir_cache, dlc_anim, file, &candidates);
       }
     }
     if (found < 0) {
@@ -459,6 +481,7 @@ static const Route *runtime_route(const char *skin, const char *origin,
     }
     free(candidates.entries);
   }
+  clear_rig_dir_cache(&dir_cache);
   if (origin)
     free(files.begin);
   else
@@ -474,6 +497,10 @@ resolved:
     if (!strcmp(routes[i]->skin, skin) &&
         !strcmp(routes[i]->origin, origin ? origin : "") &&
         same_plan(routes[i]->plan, &plan)) {
+      if (catalog) {
+        routes[i]->catalog_signature = catalog->signature;
+        routes[i]->has_catalog_signature = 1;
+      }
       free(plan.entries);
       return routes[i];
     }
@@ -484,7 +511,9 @@ resolved:
     return NULL;
   }
   *owned = plan;
-  Route value = {.plan = owned};
+  Route value = {.catalog_signature = catalog ? catalog->signature : 0,
+                 .has_catalog_signature = catalog != NULL,
+                 .plan = owned};
   snprintf(value.skin, sizeof(value.skin), "%s", skin);
   snprintf(value.origin, sizeof(value.origin), "%s", origin ? origin : "");
   memcpy(value.hero, skin, (size_t)(separator - skin));

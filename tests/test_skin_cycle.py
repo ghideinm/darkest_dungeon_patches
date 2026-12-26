@@ -124,7 +124,8 @@ class SkinCycleTest(unittest.TestCase):
                 (anim / "idle.png").write_bytes(b"own synthetic texture")
                 (anim / "alpha.sprite.idle.skel").write_bytes(b"own synthetic skeleton")
                 (anim / "alpha.sprite.idle.atlas").write_text("idle.png\nsize: 8,8\n")
-                (skin / "alpha_portrait_roster.png").write_bytes(origin.encode())
+                if suffix == "A":
+                    (skin / "alpha_portrait_roster.png").write_bytes(origin.encode())
             command = self.compile_fixture(root, windows, "portrait_fixture.c")
             for failure in (0, 1, 2):
                 for loaded_actor in (0, 1):

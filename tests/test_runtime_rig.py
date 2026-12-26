@@ -278,8 +278,12 @@ class RuntimeLoadingTest(RuntimeRigFixture, unittest.TestCase):
         source = Path(cls.temporary.name) / "runtime_fixture.c"
         source.write_text(
             """#define _GNU_SOURCE
+#include <dirent.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <sys/stat.h>
 static int allocation_budget = -1;
+static unsigned io_opendirs, io_fopens, io_stats;
 static int refuse_allocation(void) {
   if (allocation_budget < 0) return 0;
   if (!allocation_budget) return 1;
@@ -295,13 +299,34 @@ static void *fixture_calloc(size_t count, size_t size) {
 static void *fixture_realloc(void *data, size_t size) {
   return refuse_allocation() ? NULL : realloc(data, size);
 }
+static DIR *fixture_opendir(const char *path) {
+  ++io_opendirs;
+  return opendir(path);
+}
+static FILE *fixture_fopen(const char *path, const char *mode) {
+  ++io_fopens;
+  return fopen(path, mode);
+}
+static int fixture_stat(const char *path, struct stat *buf) {
+  ++io_stats;
+  return stat(path, buf);
+}
 #define malloc fixture_malloc
 #define calloc fixture_calloc
 #define realloc fixture_realloc
+#define opendir(path) fixture_opendir((path))
+#define fopen(path, mode) fixture_fopen((path), (mode))
+#define stat(path, buf) fixture_stat((path), (buf))
 """
             + '#include "'
             + (COMMON_NATIVE / "skin_rig_patch.c").as_posix()
-            + '"\nvoid dd_runtime_test_allocation_budget(int count) {allocation_budget=count;}\n'
+            + '"\n'
+            + """void dd_runtime_test_allocation_budget(int count) {allocation_budget=count;}
+void dd_runtime_test_reset_io(void) {io_opendirs=io_fopens=io_stats=0;}
+void dd_runtime_test_io_counts(unsigned *dirs, unsigned *opens, unsigned *stats) {
+  *dirs=io_opendirs; *opens=io_fopens; *stats=io_stats;
+}
+"""
         )
         subprocess.run(
             [
@@ -362,6 +387,14 @@ static void *fixture_realloc(void *data, size_t size) {
         cls.library.dd_runtime_test_change_colour.argtypes = [ctypes.c_void_p, ctypes.c_int]
         cls.library.dd_runtime_test_actor_skin.argtypes = [ctypes.c_void_p, ctypes.c_int]
         cls.library.dd_runtime_test_actor_skin.restype = ctypes.c_char_p
+        cls.library.dd_runtime_test_find_route.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        cls.library.dd_runtime_test_find_route.restype = ctypes.c_void_p
+        cls.library.dd_runtime_test_reset_io.argtypes = []
+        cls.library.dd_runtime_test_io_counts.argtypes = [
+            ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.c_uint),
+            ctypes.POINTER(ctypes.c_uint),
+        ]
 
     def setUp(self):
         super().setUp()
@@ -379,6 +412,7 @@ static void *fixture_realloc(void *data, size_t size) {
         self.callbacks, self.keys, self.loaded, self.released = [], [], [], []
         self.created, self.matches, self.destroyed = [], [], []
         self.constructor_calls = []
+        self.resolve_calls = 0
         self.create_failures = 0
         self.sources = {"idle.png": "mods/chosen/", "walk.png": "mods/chosen/"}
         self.alias = False
@@ -403,6 +437,7 @@ static void *fixture_realloc(void *data, size_t size) {
             target.contents.begin = target.contents.end = target.contents.capacity = None
 
         def resolve(storage, mount, request, output, capacity):
+            self.resolve_calls += 1
             if request.startswith(b">"):
                 text = request[1:]
             else:
@@ -1130,6 +1165,180 @@ static void *fixture_realloc(void *data, size_t size) {
                 self.library.dd_runtime_test_allocation_budget(-1)
             self.assertEqual(self.library.dd_runtime_test_source(0x1000, 0), b"")
         self.assertEqual(self.library.dd_runtime_test_source(0x2000, 0), b"")
+
+    def make_actor(self):
+        actor = ctypes.create_string_buffer(0xC00)
+        table = (ctypes.c_void_p * 8)()
+        get_class = self.callback(ctypes.c_void_p, [ctypes.c_void_p], lambda unused: 0x55)
+        table[7] = ctypes.cast(get_class, ctypes.c_void_p).value
+        struct.pack_into("<Q", actor, 0, ctypes.addressof(table))
+        self.actor_table = table
+        return actor
+
+    def io_counts(self):
+        dirs, opens, stats = ctypes.c_uint(), ctypes.c_uint(), ctypes.c_uint()
+        self.library.dd_runtime_test_io_counts(
+            ctypes.byref(dirs), ctypes.byref(opens), ctypes.byref(stats)
+        )
+        return dirs.value, opens.value, stats.value
+
+    def test_find_route_cache_hit_eliminates_disk_io_and_invalidates_on_catalog_change(self):
+        self.bind_catalog(
+            roots=[("mods/chosen/", ["alpha_E"])],
+            preserve_sources=True,
+        )
+        self.library.dd_runtime_test_bind_colour(
+            self.callback(None, [ctypes.c_void_p, ctypes.c_int], lambda t, c: None)
+        )
+        for i in range(4):
+            action = f"action_{i:02d}"
+            self.rig("mods/chosen/heroes/alpha/anim", action=action, pages=(f"{action}.png",))
+            self.texture("mods/chosen/", self.skin, f"{action}.png")
+        actor = self.make_actor()
+
+        self.library.dd_runtime_test_reset_io()
+        r1 = self.library.dd_runtime_test_find_route(actor, 4)
+        self.assertTrue(r1)
+        dirs, opens, stats = self.io_counts()
+        self.assertGreater(opens, 0)
+
+        self.library.dd_runtime_test_reset_io()
+        self.resolve_calls = 0
+        for _ in range(10):
+            self.assertEqual(self.library.dd_runtime_test_find_route(actor, 4), r1)
+        self.assertEqual(self.io_counts(), (0, 0, 0))
+        self.assertEqual(self.resolve_calls, 0)
+
+        # Adding an unrelated Mod changes catalog->signature, invalidates the fast
+        # path, and reuses the stable Route pointer when same_plan matches.
+        self.bind_catalog(
+            roots=[("mods/unrelated/", []), ("mods/chosen/", ["alpha_E"])],
+            preserve_sources=True,
+        )
+        self.library.dd_runtime_test_reset_io()
+        self.assertEqual(self.library.dd_runtime_test_find_route(actor, 4), r1)
+        self.assertGreater(self.io_counts()[1], 0)
+        self.library.dd_runtime_test_reset_io()
+        self.resolve_calls = 0
+        self.assertEqual(self.library.dd_runtime_test_find_route(actor, 4), r1)
+        self.assertEqual(self.io_counts(), (0, 0, 0))
+        self.assertEqual(self.resolve_calls, 0)
+
+        # Switching the slot's provider invalidates and resolves the new origin.
+        self.rig("mods/other/heroes/alpha/anim", action="action_00", pages=("action_00.png",))
+        self.texture("mods/other/", self.skin, "action_00.png")
+        self.bind_catalog(
+            roots=[("mods/other/", ["alpha_E"])],
+            preserve_sources=True,
+        )
+        r2 = self.library.dd_runtime_test_find_route(actor, 4)
+        self.assertTrue(r2)
+        self.assertNotEqual(r2, r1)
+
+    def test_cold_route_parses_each_atlas_once_and_does_not_cache_failures(self):
+        # Presence of base heroes/alpha selects the standard runtime_route path
+        # (RigDirCache), not the custom Mod class path.
+        (self.root / "heroes/alpha").mkdir(parents=True, exist_ok=True)
+        self.bind_catalog(roots=[("mods/chosen/", ["alpha_E"])], preserve_sources=True)
+        self.library.dd_runtime_test_bind_colour(
+            self.callback(None, [ctypes.c_void_p, ctypes.c_int], lambda t, c: None)
+        )
+        for i in range(10):
+            action = f"action_{i:02d}"
+            self.rig("mods/chosen/heroes/alpha/anim", action=action, pages=(f"{action}.png",))
+            self.texture("mods/chosen/", self.skin, f"{action}.png")
+        actor = self.make_actor()
+        # Warm the catalog separately so the counters measure only runtime_route().
+        self.assertEqual(self.library.dd_runtime_test_source(0x55, 4), b"mods/chosen/")
+
+        self.library.dd_runtime_test_reset_io()
+        route = self.library.dd_runtime_test_find_route(actor, 4)
+        self.assertTrue(route)
+        dirs, opens, _ = self.io_counts()
+        self.assertEqual(opens, 10)
+        self.assertLessEqual(dirs, 4)
+        self.assertEqual(
+            self.library.dd_runtime_test_sprite_at(self.skin.encode(), b"mods/chosen/"), 0x1234
+        )
+        self.assertEqual(self.created[-1], 10)
+
+        # A broken local rig must refuse and must NOT be negative-cached.
+        broken = self.root / "mods/chosen/heroes/alpha/alpha_E/anim/alpha.sprite.broken.skel"
+        broken.write_bytes(b"missing atlas")
+        # Bump delegate pointer (offset 0x208, included in catalog signature)
+        # while keeping the archive index valid.
+        struct.pack_into("<Q", self.root_buffers[0], 0x208, 1)
+        self.assertEqual(self.library.dd_runtime_test_source(0x55, 4), b"mods/chosen/")
+        self.assertIsNone(self.library.dd_runtime_test_find_route(actor, 4))
+        broken.unlink()
+        self.assertTrue(self.library.dd_runtime_test_find_route(actor, 4))
+
+    def test_custom_mod_class_route_cache_hit_eliminates_disk_io(self):
+        self.rig("mods/base/heroes/alpha/anim", action="idle", pages=("idle.png",))
+        self.rig("mods/base/heroes/alpha/anim", action="walk", pages=("walk.png",))
+        self.texture("mods/base/", "heroes/alpha/alpha_A", "idle.png")
+        self.texture("mods/base/", "heroes/alpha/alpha_A", "walk.png")
+        self.rig("mods/skin/heroes/alpha/alpha_B/anim", action="idle", pages=("idle.png",))
+        self.texture("mods/skin/", "heroes/alpha/alpha_B", "idle.png")
+        self.sources = {"idle.png": "mods/skin/", "walk.png": "mods/base/"}
+        self.bind_catalog(
+            roots=[("mods/skin/", ["alpha_B"]), ("mods/base/", ["alpha_A"])],
+            preserve_sources=True,
+            base_names=[],
+        )
+        self.library.dd_runtime_test_bind_colour(
+            self.callback(None, [ctypes.c_void_p, ctypes.c_int], lambda t, c: None)
+        )
+        actor = self.make_actor()
+        # Custom class lookup resolves through mounted_path against real files.
+        ptr = ctypes.c_void_p
+
+        def resolve_custom(storage, mount, request, output, capacity):
+            self.resolve_calls += 1
+            text = request[1:] if request.startswith(b">") else None
+            if text is None:
+                req = request.decode()
+                for prefix in ("mods/skin/", "mods/base/"):
+                    candidate = self.root / prefix / req
+                    if candidate.is_file():
+                        text = (prefix + req).encode()
+                        break
+            if text is None or len(text) >= capacity:
+                return False
+            ctypes.memmove(output, text + b"\0", len(text) + 1)
+            return True
+
+        resolve_cb = self.callback(
+            ctypes.c_bool, [ptr, ctypes.c_int, ctypes.c_char_p, ptr, ctypes.c_uint], resolve_custom
+        )
+        address = ctypes.addressof(ctypes.c_char.from_buffer(self.managers))
+        self.library.dd_runtime_test_bind(
+            address - 0x1D744F0,
+            self.callbacks[0],
+            self.callbacks[1],
+            resolve_cb,
+            self.callbacks[3],
+            self.callbacks[4],
+            self.callbacks[5],
+            self.callbacks[6],
+            self.callbacks[7],
+        )
+        self.bind_catalog(
+            roots=[("mods/skin/", ["alpha_B"]), ("mods/base/", ["alpha_A"])],
+            preserve_sources=True,
+            base_names=[],
+        )
+        self.library.dd_runtime_test_bind_colour(
+            self.callback(None, [ctypes.c_void_p, ctypes.c_int], lambda t, c: None)
+        )
+        r1 = self.library.dd_runtime_test_find_route(actor, 1)
+        self.assertTrue(r1)
+        self.library.dd_runtime_test_reset_io()
+        self.resolve_calls = 0
+        for _ in range(5):
+            self.assertEqual(self.library.dd_runtime_test_find_route(actor, 1), r1)
+        self.assertEqual(self.io_counts(), (0, 0, 0))
+        self.assertEqual(self.resolve_calls, 0)
 
 
 if __name__ == "__main__":

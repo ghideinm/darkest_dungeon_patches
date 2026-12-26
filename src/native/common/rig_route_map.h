@@ -21,6 +21,8 @@ typedef struct {
 typedef struct {
   char skin[256], hero[256], group[64], prefix[160];
   char origin[512];
+  uint64_t catalog_signature;
+  int has_catalog_signature;
   RigPlan *plan;
   int tested;
 } Route;
@@ -233,19 +235,13 @@ static int atlas_pages(const char *atlas, AtlasPages *files) {
   fclose(input);
   return valid ? 1 : -1;
 }
-static int atlas_uses_file(const char *atlas, const char *file) {
-  AtlasPages files = {0};
-  int result = atlas_pages(atlas, &files);
-  if (result == 1) {
-    result = 0;
-    for (size_t i = 0; i < files.count; ++i) {
-      const char *page = files.names[i], *leaf = strrchr(page, '/');
-      if (!strcmp(leaf ? leaf + 1 : page, file))
-        result = 1;
-    }
+static int atlas_pages_use_file(const AtlasPages *pages, const char *file) {
+  for (size_t i = 0; i < pages->count; ++i) {
+    const char *page = pages->names[i], *leaf = strrchr(page, '/');
+    if (!strcmp(leaf ? leaf + 1 : page, file))
+      return 1;
   }
-  clear_atlas_pages(&files);
-  return result;
+  return 0;
 }
 static int add_rig_key(RigPlan *plan, const char *key) {
   const char *leaf = strrchr(key, '/');
@@ -291,45 +287,109 @@ static int same_plan(const RigPlan *a, const RigPlan *b) {
   return 1;
 }
 #endif
-static int matching_rigs(const char *directory, const char *file,
-                         RigPlan *plan) {
+typedef struct {
+  char key[256];
+  AtlasPages pages;
+} CachedRig;
+typedef struct {
+  char directory[512];
+  int status;
+  CachedRig *rigs;
+  size_t count;
+} CachedRigDir;
+typedef struct {
+  CachedRigDir *dirs;
+  size_t count, capacity;
+} RigDirCache;
+static void clear_rig_dir_cache(RigDirCache *cache) {
+  for (size_t i = 0; i < cache->count; ++i) {
+    CachedRigDir *dir = cache->dirs + i;
+    for (size_t j = 0; j < dir->count; ++j)
+      clear_atlas_pages(&dir->rigs[j].pages);
+    free(dir->rigs);
+  }
+  free(cache->dirs);
+  *cache = (RigDirCache){0};
+}
+/* Parse each candidate rig directory and its .atlas files at most once per
+ * runtime_route() call, turning O(textures * skeletons) I/O into O(textures +
+ * skeletons) while preserving strict failure semantics. */
+static const CachedRigDir *load_rig_dir(RigDirCache *cache,
+                                        const char *directory) {
+  for (size_t i = 0; i < cache->count; ++i)
+    if (palette_path_equal(cache->dirs[i].directory, directory))
+      return cache->dirs + i;
+  if (strlen(directory) >= sizeof(cache->dirs[0].directory) ||
+      cache->count == SIZE_MAX)
+    return NULL;
+  CachedRigDir *grown = grow_array(cache->dirs, &cache->capacity,
+                                   cache->count + 1, sizeof(*cache->dirs), 4);
+  if (!grown)
+    return NULL;
+  cache->dirs = grown;
+  CachedRigDir *dir = cache->dirs + cache->count++;
+  *dir = (CachedRigDir){0};
+  memcpy(dir->directory, directory, strlen(directory) + 1);
   NativeFileMatch files = {0};
   int result = rig_files(directory, &files);
   if (result != 1) {
     free(files.begin);
-    return result;
+    dir->status = result;
+    return dir;
   }
   size_t count = (size_t)(files.end - files.begin);
+  dir->rigs = calloc(count, sizeof(*dir->rigs));
+  if (!dir->rigs) {
+    free(files.begin);
+    dir->status = -1;
+    return dir;
+  }
   for (size_t i = 0; i < count; ++i) {
     char atlas[512], key[256];
     const char *name = files.begin[i];
     size_t length = strlen(name);
     int n = snprintf(atlas, sizeof(atlas), "%s/%.*s.atlas", directory,
                      (int)length - 5, name);
-    if (n < 0 || (size_t)n >= sizeof(atlas)) {
-      result = -1;
+    int k = snprintf(key, sizeof(key), ">%s/%s", directory, name);
+    if (n < 0 || (size_t)n >= sizeof(atlas) || k < 0 ||
+        (size_t)k >= sizeof(key)) {
+      dir->status = -1;
       break;
     }
-    int uses = atlas_uses_file(atlas, file);
-    if (uses < 0) {
-      result = -1;
+    CachedRig *rig = dir->rigs + dir->count;
+    if (atlas_pages(atlas, &rig->pages) != 1) {
+      clear_atlas_pages(&rig->pages);
+      dir->status = -1;
       break;
     }
-    if (!uses)
-      continue;
-    n = snprintf(key, sizeof(key), ">%s/%s", directory, name);
-    if (n < 0 || (size_t)n >= sizeof(key) || !add_rig_key(plan, key)) {
-      result = -1;
-      break;
-    }
+    memcpy(rig->key, key, strlen(key) + 1);
+    ++dir->count;
   }
   free(files.begin);
-  return result < 0 ? -1 : (plan->count ? 1 : 0);
+  if (!dir->status)
+    dir->status = 1;
+  return dir;
+}
+static int matching_rigs_cached(RigDirCache *cache, const char *directory,
+                                const char *file, RigPlan *plan) {
+  const CachedRigDir *dir = load_rig_dir(cache, directory);
+  if (!dir || dir->status < 0)
+    return -1;
+  if (!dir->status)
+    return 0;
+  for (size_t i = 0; i < dir->count; ++i) {
+    if (!atlas_pages_use_file(&dir->rigs[i].pages, file))
+      continue;
+    if (!add_rig_key(plan, dir->rigs[i].key))
+      return -1;
+  }
+  return plan->count ? 1 : 0;
 }
 /* Match each texture to its atlas and skeleton. Independent actions may come
  * from different providers, including official DLC. */
-static int source_rigs(const char *skin, const char *file, const char *full,
-                       RigPlan *plan) {
+static int source_rigs_cached(RigDirCache *cache, const char *skin,
+                              const char *file, const char *full,
+                              RigPlan *plan) {
   char tail[512], origin[512], hero[256], candidate[512];
   if (strncmp(skin, "heroes/", 7) ||
       !path_join(tail, sizeof(tail), skin, "/anim/") ||
@@ -356,7 +416,7 @@ static int source_rigs(const char *skin, const char *file, const char *full,
     if (!path_join(directory, sizeof(directory), root, relative) ||
         !path_join(candidate, sizeof(candidate), directory, "/anim"))
       return -1;
-    int found = matching_rigs(candidate, file, plan);
+    int found = matching_rigs_cached(cache, candidate, file, plan);
     if (found < 0)
       return -1; /* Broken local rigs must not silently fall through. */
     if (found)
@@ -368,8 +428,10 @@ static int source_rigs(const char *skin, const char *file, const char *full,
 static int source_rig(const char *skin, const char *file, const char *full,
                       char out[512]) {
   RigPlan plan = {0};
-  if (source_rigs(skin, file, full, &plan) != 1 || !plan.count ||
-      !plan.entries) {
+  RigDirCache cache = {0};
+  int found = source_rigs_cached(&cache, skin, file, full, &plan);
+  clear_rig_dir_cache(&cache);
+  if (found != 1 || !plan.count || !plan.entries) {
     free(plan.entries);
     return 0;
   }

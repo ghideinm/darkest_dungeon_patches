@@ -7,7 +7,7 @@ static char mod_roots[2][0x210] = {"mods/default_mod/", "mods/extra_mod/"};
 static int probe_mode, directory_mode;
 static unsigned char campaign[0xf00], preview_node[0x80];
 static void *preview_head = campaign;
-static unsigned portrait_loads, portrait_releases, previews;
+static unsigned portrait_loads, portrait_releases, previews, resolve_calls;
 static int saw_case_folded_path;
 
 static unsigned mod_root_count(void *device) {
@@ -35,6 +35,7 @@ static void base_ab(NativeFileMatch *files, void *device, const char *path,
 }
 static bool default_resolve_file(void *unused, int mount, const char *path,
                                  char *out, unsigned capacity) {
+  ++resolve_calls;
   if (!resolve_file(unused, mount, path, out, capacity))
     return false;
 #ifdef _WIN32
@@ -206,6 +207,19 @@ int main(int argc, char **argv) {
                  ">mods/extra_mod/heroes/alpha/alpha_E/"
                  "alpha_portrait_roster.png"));
   assert(portrait_loads == 2 && portrait_releases == 2);
+  /* Repeated panel opens and colour clicks on warmed slots must hit cache. */
+  unsigned warmed_resolves = resolve_calls;
+  if (hide) {
+    check_slot(1, 2, "mods/extra_mod/");
+    check_slot(0, 0, "mods/default_mod/");
+    change_preview(klass, actor);
+  } else {
+    check_slot(1, 1, "");
+    check_slot(2, 2, "mods/extra_mod/");
+    check_slot(0, 0, "mods/default_mod/");
+    change_preview(klass, actor);
+  }
+  assert(resolve_calls == warmed_resolves);
 #ifdef _WIN32
   assert(!probe_mode || saw_case_folded_path);
 #else

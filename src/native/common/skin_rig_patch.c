@@ -105,7 +105,8 @@ static int platform_has_animation(void *sprite, const char *name);
 static void platform_install_actor_sprite(void *actor, void *old, void *sprite);
 static void **preview_sprite_slot(void *actor);
 
-static const Route *find_route(void *actor, int colour) {
+static const Route *find_route_catalog(void *actor, int colour,
+                                       SkinCatalog **io_catalog) {
   void *klass = actor_class(actor);
   if (colour < 0)
     colour = 0;
@@ -119,9 +120,12 @@ static const Route *find_route(void *actor, int colour) {
          (skin[skin_length - 1] == '/' || skin[skin_length - 1] == '\\'))
     --skin_length;
   if (runtime_enabled) {
-    const SkinCatalog *catalog = source_catalog(klass);
+    SkinCatalog *catalog =
+        io_catalog && *io_catalog ? *io_catalog : source_catalog(klass);
     if (!catalog || (unsigned)colour >= catalog->count)
       return NULL;
+    if (io_catalog)
+      *io_catalog = catalog;
     colour = masked_catalog_colour(actor, catalog, colour);
     if (colour < 0 || (size_t)colour >= catalog->count)
       return NULL;
@@ -133,6 +137,9 @@ static const Route *find_route(void *actor, int colour) {
         !strncmp(skin, routes[i]->skin, skin_length))
       return routes[i];
   return NULL;
+}
+static const Route *find_route(void *actor, int colour) {
+  return find_route_catalog(actor, colour, NULL);
 }
 static const Route *resource_route(const Handle *handle, const Route *scope) {
   void *manager = *(void **)(native_address(DD_RESOURCE));
@@ -356,11 +363,14 @@ static void override_textures(void *sprite, const char *directory) {
  * Repair every catalogue slot, including an already populated late-load cache,
  * and transfer the new native Handle's reference to the native owning vector.
  */
-static void sync_portraits(void *actor) {
+static void sync_portraits_with_catalog(void *actor, SkinCatalog *catalog) {
   if (!runtime_enabled || !load_texture)
     return;
   void **slot = preview_sprite_slot(actor);
-  const SkinCatalog *catalog = slot ? source_catalog(actor_class(actor)) : NULL;
+  if (!slot)
+    return;
+  if (!catalog)
+    catalog = source_catalog(actor_class(actor));
   if (!catalog)
     return;
   const Handles *view =
@@ -375,26 +385,43 @@ static void sync_portraits(void *actor) {
   void *manager = *(void **)(native_address(DD_RESOURCE));
   if (!manager)
     return;
-  DdGameRoot game_root;
-  game_root.state = 0;
   for (size_t i = 0; i < catalog->count; ++i) {
-    const SkinSource *source = catalog->entries + i;
-    if (!*source->origin)
+    SkinSource *source = catalog->entries + i;
+    if (!*source->origin || source->portrait_state < 0)
       continue;
-    const char *hero = source->skin + strlen("heroes/");
-    const char *separator = strchr(hero, '/');
-    char request[512], actual[512], key[256];
-    int length =
-        separator
-            ? snprintf(request, sizeof(request), "%s/%.*s_portrait_roster.png",
-                       source->skin, (int)(separator - hero), hero)
-            : -1;
-    if (length < 0 || (size_t)length >= sizeof(request) ||
-        pinned_texture(actual, source->origin, request, &game_root) != 1)
-      continue;
-    length = snprintf(key, sizeof(key), ">%s", actual);
-    if (length < 0 || (size_t)length >= sizeof(key))
-      continue;
+    if (source->portrait_state == 0) {
+      const char *hero = source->skin + strlen("heroes/");
+      const char *separator = strchr(hero, '/');
+      char request[512], actual[512];
+      int length = separator
+                       ? snprintf(request, sizeof(request),
+                                  "%s/%.*s_portrait_roster.png", source->skin,
+                                  (int)(separator - hero), hero)
+                       : -1;
+      if (length < 0 || (size_t)length >= sizeof(request)) {
+        source->portrait_key[0] = 0;
+        source->portrait_state = -1;
+        continue;
+      }
+      int found = pinned_texture(actual, source->origin, request,
+                                 catalog->game_root, NULL);
+      if (found < 0)
+        continue; /* Do not negative-cache transient stat or root errors. */
+      if (!found) {
+        source->portrait_key[0] = 0;
+        source->portrait_state = -1;
+        continue;
+      }
+      int key_len = snprintf(source->portrait_key, sizeof(source->portrait_key),
+                             ">%s", actual);
+      if (key_len < 0 || (size_t)key_len >= sizeof(source->portrait_key)) {
+        source->portrait_key[0] = 0;
+        source->portrait_state = -1;
+        continue;
+      }
+      source->portrait_state = 1;
+    }
+    const char *key = source->portrait_key;
     Handle *target = view->begin + i;
     const char *name = resource_name(manager, target);
     if (name && !strcmp(name, key))
@@ -415,13 +442,14 @@ static void sync_portraits(void *actor) {
             source->skin, source->origin);
   }
 }
-static void apply_colour(void *actor, int colour, const Route *route) {
+static void apply_colour(void *actor, int colour, const Route *route,
+                         SkinCatalog *catalog) {
   const Route *previous = override_route;
   override_route = route;
   original_colour(actor, colour);
   override_route = previous;
   if (route)
-    sync_portraits(actor);
+    sync_portraits_with_catalog(actor, catalog);
 }
 static int retry_native_actor(void *actor, int requested) {
   const ActorSprite *entry = actor_sprite_slot(actor, 0);
@@ -431,15 +459,16 @@ static int retry_native_actor(void *actor, int requested) {
          requested >= 0 && requested != int_at(actor, DD_ACTOR_COLOUR_OFFSET);
 }
 static void apply_native_colour(void *actor, int colour) {
-  apply_colour(actor, colour, NULL);
+  apply_colour(actor, colour, NULL, NULL);
   ActorSprite *entry = actor_sprite_slot(actor, 0);
   if (entry && !entry->routed && !entry->pending && entry->sprite &&
       entry->sprite == pointer_at(actor, DD_ACTOR_SPRITE_OFFSET))
     entry->fallback_initialized = 1;
 }
-static void apply_preview(void *panel, void *actor, const Route *route) {
+static void apply_preview(void *panel, void *actor, const Route *route,
+                          SkinCatalog *catalog) {
   if (route)
-    sync_portraits(actor);
+    sync_portraits_with_catalog(actor, catalog);
   const Route *previous = override_route;
   override_route = route;
   original_preview(panel, actor);
@@ -504,7 +533,7 @@ static void change_colour(void *actor, int requested) {
   SkinCycle cycle = begin_skin_cycle(actor, requested);
   for (;;) {
     int colour = cycle.colour;
-    const Route *route = find_route(actor, colour);
+    const Route *route = find_route_catalog(actor, colour, &cycle.catalog);
     if (!route && cycle.remaining) {
       if (skip_skin(&cycle, "route_unavailable"))
         continue;
@@ -512,7 +541,7 @@ static void change_colour(void *actor, int requested) {
     }
     void *old = pointer_at(actor, DD_ACTOR_SPRITE_OFFSET);
     if ((late || native) && !route) {
-      apply_colour(actor, colour, NULL);
+      apply_colour(actor, colour, NULL, cycle.catalog);
       return;
     }
     if (!route && runtime_enabled && runtime_actor(actor))
@@ -520,7 +549,7 @@ static void change_colour(void *actor, int requested) {
     if (!route || !old || sprite_matches(old, route)) {
       if ((late || native) && route)
         remember_actor_sprite(actor, old);
-      apply_colour(actor, colour, route);
+      apply_colour(actor, colour, route, cycle.catalog);
       return;
     }
     char name[256];
@@ -560,7 +589,7 @@ static void change_colour(void *actor, int requested) {
     }
     platform_install_actor_sprite(actor, old, sprite);
     remember_actor_sprite(actor, sprite);
-    apply_colour(actor, colour, route);
+    apply_colour(actor, colour, route, cycle.catalog);
     start_animation(sprite, name, time);
     discard_sprite(old);
     dprintf(2,
@@ -576,12 +605,15 @@ static void change_preview(void *panel, void *actor) {
   if (late_actor_sprite(actor))
     change_colour(actor, int_at(actor, DD_ACTOR_COLOUR_OFFSET));
   int native = native_actor_sprite(actor);
+  SkinCatalog *catalog = NULL;
   const Route *route =
-      native ? NULL : find_route(actor, int_at(actor, DD_ACTOR_COLOUR_OFFSET));
+      native ? NULL
+             : find_route_catalog(actor, int_at(actor, DD_ACTOR_COLOUR_OFFSET),
+                                  &catalog);
   if (!native && !route && runtime_enabled && runtime_actor(actor))
     return;
   if (!native && !route) {
-    apply_preview(panel, actor, NULL);
+    apply_preview(panel, actor, NULL, catalog);
     return;
   }
   void **slot = preview_sprite_slot(actor);
@@ -609,7 +641,7 @@ static void change_preview(void *panel, void *actor) {
         return;
     }
   }
-  apply_preview(panel, actor, route);
+  apply_preview(panel, actor, route, catalog);
 }
 #ifdef DD_RIG_RUNTIME_TEST
 /* Offline adapter: exercise discovery and native ownership calls with fake
@@ -702,11 +734,13 @@ void dd_runtime_test_hide_vanilla(int enabled) {
 }
 int dd_runtime_test_visible_colour(void *klass, int requested, int current) {
   const SkinCatalog *catalog = source_catalog(klass);
-  char game_root[4096];
-  if (!catalog || !dd_config.hide_vanilla_skins ||
-      !getcwd(game_root, sizeof(game_root)))
+  if (!catalog || !dd_config.hide_vanilla_skins || !*catalog->game_root)
     return requested;
-  return visible_catalog_colour(catalog, requested, current, game_root);
+  return visible_catalog_colour(catalog, requested, current,
+                                catalog->game_root);
+}
+const void *dd_runtime_test_find_route(void *actor, int colour) {
+  return find_route(actor, colour);
 }
 void dd_runtime_test_bind_colour(void (*apply)(void *, int)) {
   original_colour = apply;

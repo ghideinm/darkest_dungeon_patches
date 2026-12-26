@@ -79,6 +79,7 @@ int main(int argc, char **argv) {
   void *saved = pointer_at(actor, DD_ACTOR_SPRITE_OFFSET);
   unsigned before = applied;
   refuse_routes = 1;
+  put_pointer(root, 0x208, (char *)manager_pointer + 1);
   change_colour(actor, 3);
   assert(refused_paths == 3 && applied == before);
   assert(int_at(actor, 0xb68) == 2);
