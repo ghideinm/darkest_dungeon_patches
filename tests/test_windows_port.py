@@ -145,6 +145,10 @@ int main(void) {
   strcpy(choices[2].origin,"C:/Game/mods/dlc_theme/");
   strcpy(choices[3].origin,"mods/other/");
   SkinCatalog catalog={.count=4,.entries=choices};
+  assert(palette_path_equal("heroes/alpha/alpha_A/anim/idle.png",
+                            "HEROES\\Alpha\\alpha_a\\Anim/IDLE.PNG"));
+  assert(!palette_path_equal("heroes/alpha/alpha_A/", "heroes/alpha/alpha_B/"));
+  assert(palette_path_equal(NULL, NULL) && !palette_path_equal(NULL, "a"));
   assert(palette_official_source(choices[1].origin,"c:/game"));
   assert(!palette_official_source(choices[2].origin,"c:/game"));
   assert(visible_catalog_colour(&catalog,0,3,"c:/game")==2);

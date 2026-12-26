@@ -32,6 +32,18 @@ static inline unsigned char palette_path_char(unsigned char c) {
 #endif
   return c;
 }
+static inline int palette_path_equal(const char *a, const char *b) {
+  if (!a || !b)
+    return a == b;
+  while (*a && *b) {
+    if (palette_path_char((unsigned char)*a) !=
+        palette_path_char((unsigned char)*b))
+      return 0;
+    ++a;
+    ++b;
+  }
+  return *a == *b;
+}
 /* Only the base device and the game's own dlc/ subtree are official. A user
  * Mod with a nested directory called dlc is still a user Mod. */
 static inline int palette_official_source(const char *origin,

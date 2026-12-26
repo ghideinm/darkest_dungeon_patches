@@ -36,9 +36,127 @@ static uint64_t hash_bytes(uint64_t hash, const void *bytes, size_t count) {
     hash = (hash ^ p[i]) * UINT64_C(1099511628211);
   return hash;
 }
+static int join_root_path(char *out, size_t capacity, const char *root,
+                          const char *relative) {
+  if (!relative)
+    return 0;
+  if (!root || !*root)
+    return path_join(out, capacity, "", relative);
+  size_t first = strlen(root);
+  int need_sep = root[first - 1] != '/' && root[first - 1] != '\\' &&
+                 relative[0] != '/' && relative[0] != '\\';
+  size_t second = strlen(relative);
+  if (first >= capacity || (size_t)need_sep >= capacity - first ||
+      second >= capacity - first - (size_t)need_sep)
+    return 0;
+  memmove(out, root, first);
+  if (need_sep)
+    out[first] = '/';
+  memmove(out + first + (size_t)need_sep, relative, second + 1);
+  return 1;
+}
+typedef struct {
+  int state;
+  char path[4096];
+} DdGameRoot;
+static const char *cached_game_root(DdGameRoot *root) {
+  if (!root)
+    return "";
+  if (!root->state)
+    root->state = getcwd(root->path, sizeof(root->path)) ? 1 : -1;
+  return root->state > 0 ? root->path : "";
+}
+static int directory_exists(const char *path) {
+  struct stat info;
+  return !stat(path, &info) && S_ISDIR(info.st_mode);
+}
+static int regular_nonempty_file(const char *path) {
+  struct stat info;
+  return !stat(path, &info) && S_ISREG(info.st_mode) && info.st_size > 0;
+}
+static int skin_has_mod_assets(const char *origin, const char *skin) {
+  if (!origin || !skin)
+    return 0;
+  char anim_rel[512], path[1024];
+  if (!path_join(anim_rel, sizeof(anim_rel), skin, "/anim") ||
+      !join_root_path(path, sizeof(path), origin, anim_rel))
+    return 0;
+  DIR *dir = opendir(path);
+  if (!dir)
+    return 0;
+  int found = 0;
+  struct dirent *entry;
+  while ((entry = readdir(dir))) {
+    if (!image_name(entry->d_name))
+      continue;
+    char file[1536];
+    if (join_root_path(file, sizeof(file), path, entry->d_name) &&
+        regular_nonempty_file(file)) {
+      found = 1;
+      break;
+    }
+  }
+  closedir(dir);
+  return found;
+}
+static int catalog_has_mod_skin(const SkinCatalog *catalog, const char *skin,
+                                const char *game_root) {
+  for (size_t i = 0; i < catalog->count; ++i)
+    if (!palette_official_source(catalog->entries[i].origin, game_root) &&
+        palette_path_equal(catalog->entries[i].skin, skin))
+      return 1;
+  return 0;
+}
+static void resolve_overridden_official_entries(SkinCatalog *catalog,
+                                                void *klass, void *device,
+                                                unsigned roots,
+                                                const char *hero,
+                                                const char *game_root) {
+  if (!roots || !game_root || !*game_root || !hero ||
+      strncmp(hero, "heroes/", 7))
+    return;
+  int need_probe = 0;
+  for (size_t i = 0; i < catalog->count; ++i)
+    if (palette_official_source(catalog->entries[i].origin, game_root) &&
+        !catalog_has_mod_skin(catalog, catalog->entries[i].skin, game_root)) {
+      need_probe = 1;
+      break;
+    }
+  if (!need_probe)
+    return;
+  for (unsigned r = roots; r-- > 0;) {
+    const char *origin = alternate_root(device, r);
+    if (!origin || !memchr(origin, 0, 512) ||
+        palette_official_source(origin, game_root))
+      continue;
+    char hero_dir[1024];
+    if (!join_root_path(hero_dir, sizeof(hero_dir), origin, hero) ||
+        !directory_exists(hero_dir))
+      continue;
+    int still_unresolved = 0;
+    for (size_t i = 0; i < catalog->count; ++i) {
+      SkinSource *entry = catalog->entries + i;
+      if (!palette_official_source(entry->origin, game_root) ||
+          catalog_has_mod_skin(catalog, entry->skin, game_root))
+        continue;
+      if (skin_has_mod_assets(origin, entry->skin)) {
+        snprintf(entry->origin, sizeof(entry->origin), "%s", origin);
+        dprintf(2,
+                "DD_RIG_PALETTE_OVERRIDE_DETECTED class=%p index=%zu skin=%s "
+                "source=%s\n",
+                klass, i, entry->skin, origin);
+      } else {
+        still_unresolved = 1;
+      }
+    }
+    if (!still_unresolved)
+      break;
+  }
+}
 static int add_catalog_files(SkinCatalog *catalog, size_t limit,
                              const NativeFileMatch *files, const char *hero,
-                             const char *origin, const char *game_root) {
+                             const char *origin, const char *game_root,
+                             int preserve_sources) {
   size_t count;
   if (!file_match_count(files, &count))
     return 0;
@@ -51,15 +169,13 @@ static int add_catalog_files(SkinCatalog *catalog, size_t limit,
      * during enumeration, so its identity includes both source and name. */
     for (j = 0; j < catalog->count; ++j)
       if (!strcmp(catalog->entries[j].raw, raw) &&
-          (!preserve_palette_sources ||
-           !strcmp(catalog->entries[j].origin, origin)))
+          (!preserve_sources || !strcmp(catalog->entries[j].origin, origin)))
         break;
     if (j != catalog->count) {
-      /* Linux merges identical raw names. When masking official choices,
-       * route that shared index to the first (highest-priority) Mod provider.
-       */
-      if (dd_config.hide_vanilla_skins && !preserve_palette_sources &&
-          *game_root &&
+      /* When entries share a single native index, always route that index to
+       * the first (highest-priority) Mod provider. Skip if getcwd() failed so
+       * absolute official DLC paths cannot be misclassified as Mods. */
+      if (!preserve_sources && *game_root &&
           palette_official_source(catalog->entries[j].origin, game_root) &&
           !palette_official_source(origin, game_root))
         snprintf(catalog->entries[j].origin, sizeof(catalog->entries[j].origin),
@@ -79,6 +195,51 @@ static int add_catalog_files(SkinCatalog *catalog, size_t limit,
       entry->skin[--length] = 0;
   }
   return 1;
+}
+static int build_catalog(SkinCatalog *catalog, void *klass, void *device,
+                         unsigned count, unsigned roots, const char *hero,
+                         const char *directory, const char *pattern,
+                         const char *game_root, int preserve_sources) {
+  catalog->count = 0;
+  memset(catalog->entries, 0, count * sizeof(*catalog->entries));
+  NativeFileMatch files = {0};
+  match_device(&files, device, directory, pattern, 0, 0, 0);
+  int valid = add_catalog_files(catalog, count, &files, hero, "", game_root,
+                                preserve_sources);
+  destroy_match(&files);
+  /* IO_FindFiles enumerates the base device first, then alternate roots in
+   * reverse order. Keep the origin before its duplicate-name merge loses it. */
+  for (unsigned i = roots; valid && i-- > 0;) {
+    const void *root = alternate_root(device, i);
+    const char *origin = root;
+    void *archive = pointer_at(root, DD_ALT_ROOT_ARCHIVE_OFFSET);
+    void *delegate = pointer_at(root, DD_ALT_ROOT_DELEGATE_OFFSET);
+    files = (NativeFileMatch){0};
+    if (archive)
+      match_archive(archive, &files, directory, pattern, 0, 0, false);
+    else {
+      char full[1024];
+      if (!join_root_path(full, sizeof(full), origin, directory)) {
+        valid = 0;
+        break;
+      }
+      match_device(&files, delegate ? delegate : device, full, pattern, 0, 0,
+                   0);
+    }
+    valid = add_catalog_files(catalog, count, &files, hero, origin, game_root,
+                              preserve_sources);
+    destroy_match(&files);
+  }
+  if (catalog->count != count)
+    valid = 0;
+  for (size_t i = 0; valid && i < catalog->count; ++i) {
+    char expected[512];
+    int n = snprintf(expected, sizeof(expected), "%s/%s/", hero,
+                     catalog->entries[i].raw);
+    valid = n > 0 && (size_t)n < sizeof(expected) &&
+            !strcmp(expected, colour_path(klass, (unsigned)i));
+  }
+  return valid;
 }
 static const SkinCatalog *source_catalog(void *klass) {
   unsigned count = colour_count(klass);
@@ -105,9 +266,13 @@ static const SkinCatalog *source_catalog(void *klass) {
 #endif
   if (n < 0 || (size_t)n >= sizeof(pattern))
     return NULL;
+  DdGameRoot game_root;
+  game_root.state = 0;
+  const char *root_path = cached_game_root(&game_root);
   uint64_t signature = UINT64_C(14695981039346656037);
   signature = hash_bytes(signature, &dd_config.hide_vanilla_skins,
                          sizeof(dd_config.hide_vanilla_skins));
+  signature = hash_bytes(signature, root_path, strlen(root_path) + 1);
   for (unsigned i = 0; i < count; ++i) {
     const char *path = colour_path(klass, i);
     if (!path || strnlen(path, 512) == 512)
@@ -135,43 +300,15 @@ static const SkinCatalog *source_catalog(void *klass) {
             klass);
     return NULL;
   }
-  NativeFileMatch files = {0};
-  char game_root[4096] = {0};
-  if (!getcwd(game_root, sizeof(game_root)))
-    *game_root = 0;
-  match_device(&files, device, directory, pattern, 0, 0, 0);
-  int valid = add_catalog_files(&catalog, count, &files, hero, "", game_root);
-  destroy_match(&files);
-  /* IO_FindFiles enumerates the base device first, then alternate roots in
-   * reverse order. Keep the origin before its duplicate-name merge loses it. */
-  for (unsigned i = roots; valid && i-- > 0;) {
-    const void *root = alternate_root(device, i);
-    const char *origin = root;
-    void *archive = pointer_at(root, DD_ALT_ROOT_ARCHIVE_OFFSET);
-    void *delegate = pointer_at(root, DD_ALT_ROOT_DELEGATE_OFFSET);
-    files = (NativeFileMatch){0};
-    if (archive)
-      match_archive(archive, &files, directory, pattern, 0, 0, false);
-    else {
-      char full[1024];
-      if (!path_join(full, sizeof(full), origin, directory)) {
-        valid = 0;
-        break;
-      }
-      match_device(&files, delegate ? delegate : device, full, pattern, 0, 0,
-                   0);
-    }
-    valid = add_catalog_files(&catalog, count, &files, hero, origin, game_root);
-    destroy_match(&files);
-  }
-  if (catalog.count != count)
-    valid = 0;
-  for (size_t i = 0; valid && i < catalog.count; ++i) {
-    char expected[512];
-    n = snprintf(expected, sizeof(expected), "%s/%s/", hero,
-                 catalog.entries[i].raw);
-    valid = n > 0 && (size_t)n < sizeof(expected) &&
-            !strcmp(expected, colour_path(klass, (unsigned)i));
+  int valid =
+      build_catalog(&catalog, klass, device, count, roots, hero, directory,
+                    pattern, root_path, preserve_palette_sources);
+  if (!valid && preserve_palette_sources) {
+    valid = build_catalog(&catalog, klass, device, count, roots, hero,
+                          directory, pattern, root_path, 0);
+    if (valid)
+      dprintf(2, "DD_RIG_PALETTE_CATALOG_MERGED class=%p entries=%zu\n", klass,
+              catalog.count);
   }
   if (!valid) {
     dprintf(2, "DD_RIG_PALETTE_CATALOG_REFUSED class=%p native=%u found=%zu\n",
@@ -179,6 +316,8 @@ static const SkinCatalog *source_catalog(void *klass) {
     free(catalog.entries);
     return NULL;
   }
+  resolve_overridden_official_entries(&catalog, klass, device, roots, hero,
+                                      root_path);
   for (size_t i = 0; i < catalog.count; ++i)
     dprintf(2, "DD_RIG_PALETTE_ENTRY class=%p index=%zu skin=%s source=%s\n",
             klass, i, catalog.entries[i].skin,

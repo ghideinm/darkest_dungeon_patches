@@ -151,6 +151,11 @@ int main(void) {
     assert(files.end-files.begin == 4 && destroyed == before);
     destroy(&files);
   }
+  assert(palette_path_equal("heroes/alpha/alpha_A/anim/idle.png",
+                            "heroes\\alpha\\alpha_A\\anim/idle.png"));
+  assert(!palette_path_equal("heroes/alpha/alpha_A/", "heroes/alpha/alpha_B/"));
+  assert(palette_path_equal(NULL, NULL));
+  assert(!palette_path_equal(NULL, "a") && !palette_path_equal("a", NULL));
   return 0;
 }
 """)
@@ -482,7 +487,9 @@ static void *fixture_realloc(void *data, size_t size) {
         )
         self.Vector, self.Handle, self.callback = Vector, Handle, callback
 
-    def bind_catalog(self, roots=None, preserve_sources=False, base_names=None):
+    def bind_catalog(
+        self, roots=None, preserve_sources=False, base_names=None, directory_roots=False
+    ):
         ptr = ctypes.c_void_p
         self.base_names = base_names if base_names is not None else [f"alpha_{c}" for c in "ABCD"]
         # Archive-backed Mod indices omit the trailing directory separator;
@@ -504,12 +511,13 @@ static void *fixture_realloc(void *data, size_t size) {
         for i, (origin, _) in enumerate(self.root_specs):
             entry = ctypes.create_string_buffer(0x210)
             ctypes.memmove(entry, origin.encode() + b"\0", len(origin) + 1)
-            struct.pack_into("<Q", entry, 0x200, i + 1)
+            struct.pack_into("<Q", entry, 0x200, 0 if directory_roots else i + 1)
             self.root_buffers.append(entry)
         self.storage = ctypes.create_string_buffer(0x40)
         struct.pack_into("<Q", self.storage, 0x38, 0x55)
         ctypes.c_void_p.from_buffer(self.managers, 0).value = ctypes.addressof(self.storage)
         self.catalog_vectors = []
+        self.device_match_queries = []
 
         def fill(target, names):
             entries = ((ctypes.c_char * 256) * len(names))()
@@ -522,8 +530,17 @@ static void *fixture_realloc(void *data, size_t size) {
             )
 
         def match(target, device, directory, pattern, details, depth, flags):
-            self.assertEqual((directory, details, depth, flags), (b"heroes/alpha/", 0, 0, 0))
-            fill(target, [name + ("" if preserve_sources else "/") for name in self.base_names])
+            self.assertEqual((details, depth, flags), (0, 0, 0))
+            if directory == b"heroes/alpha/":
+                fill(target, [name + ("" if preserve_sources else "/") for name in self.base_names])
+                return
+            self.device_match_queries.append(directory)
+            for origin, names in self.root_specs:
+                prefix = origin.rstrip("/").encode() + b"/heroes/alpha/"
+                if directory == prefix:
+                    fill(target, names)
+                    return
+            fill(target, [])
 
         def archive(device, target, directory, pattern, details, depth, include):
             fill(target, self.root_specs[device - 1][1])
@@ -648,18 +665,212 @@ static void *fixture_realloc(void *data, size_t size) {
         self.assertEqual(self.library.dd_runtime_test_source(0x55, 0), absolute.encode())
         self.assertEqual(self.library.dd_runtime_test_visible_colour(0x55, 0, 0), 0)
 
-    def test_linux_shared_palette_index_uses_mod_provider_only_when_enabled(self):
+    def test_shared_palette_index_always_uses_highest_priority_mod_provider(self):
         self.bind_catalog(roots=[("mods/second/", ["alpha_A/"]), ("mods/first/", ["alpha_A/"])])
         self.path_buffers = [
             ctypes.create_string_buffer(f"heroes/alpha/alpha_{c}//".encode()) for c in "ABCD"
         ]
-        self.assertEqual(self.library.dd_runtime_test_source(0x55, 0), b"")
+        self.assertEqual(self.library.dd_runtime_test_source(0x55, 0), b"mods/first/")
+        self.assertEqual(self.library.dd_runtime_test_source(0x55, 1), b"")
+        for i in range(4):
+            self.assertEqual(self.library.dd_runtime_test_visible_colour(0x55, i, 0), i)
         self.library.dd_runtime_test_hide_vanilla(1)
         self.assertEqual(self.library.dd_runtime_test_source(0x55, 0), b"mods/first/")
         for i in range(4):
             self.assertEqual(self.library.dd_runtime_test_visible_colour(0x55, i, 0), 0)
         self.library.dd_runtime_test_hide_vanilla(0)
+        self.assertEqual(self.library.dd_runtime_test_source(0x55, 0), b"mods/first/")
+        self.assertEqual(self.library.dd_runtime_test_visible_colour(0x55, 1, 0), 1)
+
+    def test_windows_delayed_load_falls_back_to_merged_catalog_for_modded_default_slot(self):
+        self.bind_catalog(
+            roots=[
+                ("mods/extra/", ["alpha_E"]),
+                ("mods/lower/", ["alpha_A"]),
+                ("mods/upper/", ["alpha_A"]),
+            ],
+            preserve_sources=True,
+        )
+        self.path_buffers = [
+            ctypes.create_string_buffer(f"heroes/alpha/alpha_{c}/".encode()) for c in "ABCDE"
+        ]
+        self.assertEqual(
+            [self.library.dd_runtime_test_source(0x55, i) for i in range(5)],
+            [b"mods/upper/", b"", b"", b"", b"mods/extra/"],
+        )
+        choose = self.library.dd_runtime_test_visible_colour
+        self.library.dd_runtime_test_hide_vanilla(1)
+        for current in range(5):
+            for requested in range(5):
+                self.assertIn(choose(0x55, requested, current), (0, 4))
+        self.assertEqual(choose(0x55, 1, 0), 4)
+        self.assertEqual(choose(0x55, 3, 4), 0)
+        self.assertEqual(choose(0x55, 0, 4), 0)
+        self.library.dd_runtime_test_hide_vanilla(0)
+        for i in range(5):
+            self.assertEqual(choose(0x55, i, 0), i)
+        self.assertEqual(self.library.dd_runtime_test_source(0x55, 0), b"mods/upper/")
+
+        # Single default-slot Mod with no extra palette entries.
+        self.bind_catalog(roots=[("mods/upper/", ["alpha_A"])], preserve_sources=True)
+        self.path_buffers = [
+            ctypes.create_string_buffer(f"heroes/alpha/alpha_{c}/".encode()) for c in "ABCD"
+        ]
+        self.library.dd_runtime_test_hide_vanilla(1)
+        self.assertEqual(self.library.dd_runtime_test_source(0x55, 0), b"mods/upper/")
+        for i in range(4):
+            self.assertEqual(choose(0x55, i, 0), 0)
+
+    def test_probe_detects_default_slot_mod_missed_by_directory_enumeration(self):
+        self.texture("mods/lower/", "heroes/alpha/alpha_A", "idle.png")
+        self.texture("mods/upper/", "heroes/alpha/alpha_A", "idle.png")
+        self.bind_catalog(
+            roots=[
+                ("mods/extra/", ["alpha_E"]),
+                ("mods/lower/", []),
+                ("mods/upper/", []),
+            ],
+            preserve_sources=True,
+        )
+        self.assertEqual(
+            [self.library.dd_runtime_test_source(0x55, i) for i in range(5)],
+            [b"mods/upper/", b"", b"", b"", b"mods/extra/"],
+        )
+        self.library.dd_runtime_test_hide_vanilla(1)
+        choose = self.library.dd_runtime_test_visible_colour
+        for current in range(5):
+            for requested in range(5):
+                self.assertIn(choose(0x55, requested, current), (0, 4))
+        self.assertEqual(choose(0x55, 1, 0), 4)
+        self.assertEqual(choose(0x55, 3, 4), 0)
+        self.library.dd_runtime_test_hide_vanilla(0)
+        self.assertEqual(self.library.dd_runtime_test_source(0x55, 0), b"mods/upper/")
+
+    def test_probe_ignores_non_skin_and_portrait_only_and_supports_dlc_and_no_slash(self):
+        # Non-skin Mod: empty anim directory, non-image file, and 0-byte png.
+        tweaks_anim = self.root / "mods/tweaks/heroes/alpha/alpha_A/anim"
+        tweaks_anim.mkdir(parents=True, exist_ok=True)
+        (tweaks_anim / "notes.txt").write_text("not a texture")
+        (tweaks_anim / "empty.png").write_bytes(b"")
+        self.bind_catalog(
+            roots=[("mods/extra/", ["alpha_E"]), ("mods/tweaks/", [])],
+            preserve_sources=True,
+        )
+        self.library.dd_runtime_test_hide_vanilla(1)
         self.assertEqual(self.library.dd_runtime_test_source(0x55, 0), b"")
+        self.assertEqual(self.library.dd_runtime_test_visible_colour(0x55, 0, 4), 4)
+
+        # Portrait-only Mod must not resurrect vanilla body skins under hide_vanilla_skins=1.
+        portrait = self.root / "mods/portrait/heroes/alpha/alpha_A/alpha_portrait_roster.png"
+        portrait.parent.mkdir(parents=True, exist_ok=True)
+        portrait.write_bytes(b"portrait fixture")
+        self.bind_catalog(
+            roots=[("mods/extra/", ["alpha_E"]), ("mods/portrait/", [])],
+            preserve_sources=True,
+        )
+        self.assertEqual(self.library.dd_runtime_test_source(0x55, 0), b"")
+        self.assertEqual(self.library.dd_runtime_test_visible_colour(0x55, 0, 4), 4)
+
+        # Official DLC hero (absolute path, no trailing slash) with a texture-only
+        # default-slot Mod missed by enumeration: both catalog ownership AND
+        # runtime skeleton loading must succeed against the official DLC root.
+        dlc_abs = str(self.root / "dlc/official")
+        self.rig("dlc/official/heroes/alpha/anim", action="idle", pages=("idle.png",))
+        self.texture("mods/sb_mod/", "heroes/alpha/alpha_A", "idle.png")
+        self.bind_catalog(
+            roots=[("mods/sb_mod/", []), (dlc_abs, ["alpha_A", "alpha_B"])],
+            preserve_sources=True,
+            base_names=[],
+        )
+        self.assertEqual(self.library.dd_runtime_test_source(0x55, 0), b"mods/sb_mod/")
+        self.assertEqual(self.library.dd_runtime_test_source(0x55, 1), dlc_abs.encode())
+        self.assertEqual(self.library.dd_runtime_test_visible_colour(0x55, 1, 0), 0)
+        self.assertEqual(
+            self.library.dd_runtime_test_sprite_at(b"heroes/alpha/alpha_A", b"mods/sb_mod/"),
+            0x1234,
+        )
+        self.assertEqual(
+            self.loaded[-1][0],
+            f">{dlc_abs}/heroes/alpha/anim/alpha.sprite.idle.skel",
+        )
+        self.assertEqual(
+            self.library.dd_runtime_test_texture(b"heroes/alpha/alpha_A", b"mods/sb_mod/", 0),
+            b">mods/sb_mod/heroes/alpha/alpha_A/anim/",
+        )
+
+        # Absolute-path official DLC texture fallback for a partial Mod override.
+        self.rig("dlc/official/heroes/alpha/anim", action="dead", pages=("dead.png",))
+        self.texture("dlc/official/", "heroes/alpha/alpha_A", "dead.png")
+        self.rig("heroes/alpha/anim", action="walk", pages=("walk.png",))
+        self.texture("", "heroes/alpha/alpha_A", "walk.png")
+        self.rig("mods/partial/heroes/alpha/anim", action="idle", pages=("idle.png",))
+        self.texture("mods/partial/", "heroes/alpha/alpha_A", "idle.png")
+        self.bind_catalog(
+            roots=[(dlc_abs, []), ("mods/partial/", ["alpha_A"])],
+            preserve_sources=True,
+        )
+        self.loaded.clear()
+        self.assertEqual(
+            self.library.dd_runtime_test_sprite_at(b"heroes/alpha/alpha_A", b"mods/partial/"),
+            0x1234,
+        )
+        self.assertEqual(
+            [item[0] for item in self.loaded],
+            [
+                f">{dlc_abs}/heroes/alpha/anim/alpha.sprite.dead.skel",
+                ">heroes/alpha/anim/alpha.sprite.walk.skel",
+                ">mods/partial/heroes/alpha/anim/alpha.sprite.idle.skel",
+            ],
+        )
+
+        # Origin without trailing slash resolves both catalog probe and rig loading.
+        self.texture("mods/no_slash/", "heroes/alpha/alpha_A", "idle.png")
+        self.rig("mods/no_slash/heroes/alpha/anim", action="idle", pages=("idle.png",))
+        self.bind_catalog(roots=[("mods/no_slash", [])], preserve_sources=True)
+        self.assertEqual(self.library.dd_runtime_test_source(0x55, 0), b"mods/no_slash")
+        self.assertEqual(
+            self.library.dd_runtime_test_sprite_at(b"heroes/alpha/alpha_A", b"mods/no_slash"),
+            0x1234,
+        )
+
+    def test_directory_backed_mod_roots_join_paths_and_merge_default_slots(self):
+        self.bind_catalog(
+            roots=[("mods/dir_mod/", ["alpha_A"]), ("mods/dir_no_slash", ["alpha_A"])],
+            preserve_sources=True,
+            directory_roots=True,
+        )
+        self.path_buffers = [
+            ctypes.create_string_buffer(f"heroes/alpha/alpha_{c}/".encode()) for c in "ABCD"
+        ]
+        self.assertEqual(self.library.dd_runtime_test_source(0x55, 0), b"mods/dir_no_slash")
+        self.assertEqual(self.library.dd_runtime_test_source(0x55, 1), b"")
+        self.assertIn(b"mods/dir_no_slash/heroes/alpha/", self.device_match_queries)
+        self.assertIn(b"mods/dir_mod/heroes/alpha/", self.device_match_queries)
+
+        self.texture("mods/dir_probe/", "heroes/alpha/alpha_A", "idle.png")
+        self.bind_catalog(
+            roots=[("mods/dir_probe", [])],
+            preserve_sources=True,
+            directory_roots=True,
+        )
+        self.assertEqual(self.library.dd_runtime_test_source(0x55, 0), b"mods/dir_probe")
+        self.assertIn(b"mods/dir_probe/heroes/alpha/", self.device_match_queries)
+
+    def test_probe_does_not_duplicate_when_preserved_mod_slot_already_exists(self):
+        self.texture("mods/modA/", "heroes/alpha/alpha_A", "idle.png")
+        self.bind_catalog(roots=[("mods/modA/", ["alpha_A"])], preserve_sources=True)
+        self.assertEqual(
+            [self.library.dd_runtime_test_source(0x55, i) for i in range(5)],
+            [b"", b"", b"", b"", b"mods/modA/"],
+        )
+        choose = self.library.dd_runtime_test_visible_colour
+        self.library.dd_runtime_test_hide_vanilla(1)
+        for current in range(5):
+            for requested in range(5):
+                self.assertEqual(choose(0x55, requested, current), 4)
+        self.library.dd_runtime_test_hide_vanilla(0)
+        self.assertEqual(self.library.dd_runtime_test_source(0x55, 0), b"")
+        self.assertEqual(self.library.dd_runtime_test_source(0x55, 4), b"mods/modA/")
 
     def test_initial_route_preview_and_colour_setter_choose_mod_skin(self):
         self.bind_catalog(

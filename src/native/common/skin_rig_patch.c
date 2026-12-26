@@ -375,6 +375,8 @@ static void sync_portraits(void *actor) {
   void *manager = *(void **)(native_address(DD_RESOURCE));
   if (!manager)
     return;
+  DdGameRoot game_root;
+  game_root.state = 0;
   for (size_t i = 0; i < catalog->count; ++i) {
     const SkinSource *source = catalog->entries + i;
     if (!*source->origin)
@@ -388,7 +390,7 @@ static void sync_portraits(void *actor) {
                        source->skin, (int)(separator - hero), hero)
             : -1;
     if (length < 0 || (size_t)length >= sizeof(request) ||
-        pinned_texture(actual, source->origin, request) != 1)
+        pinned_texture(actual, source->origin, request, &game_root) != 1)
       continue;
     length = snprintf(key, sizeof(key), ">%s", actual);
     if (length < 0 || (size_t)length >= sizeof(key))

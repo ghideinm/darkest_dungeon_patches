@@ -7,7 +7,7 @@
 static int append_palette_files(NativeFileMatch *files, const char *origin,
                                 const char *palette) {
   char directory[1024];
-  if (!path_join(directory, sizeof(directory), origin, palette))
+  if (!join_root_path(directory, sizeof(directory), origin, palette))
     return 0;
   DIR *dir = opendir(directory);
   if (!dir)
@@ -33,7 +33,7 @@ static int append_palette_files(NativeFileMatch *files, const char *origin,
 }
 static int disk_texture(char out[512], const char *origin,
                         const char *request) {
-  if (!path_join(out, 512, origin, request))
+  if (!join_root_path(out, 512, origin, request))
     return -1;
   struct stat info;
   if (stat(out, &info))
@@ -41,7 +41,7 @@ static int disk_texture(char out[512], const char *origin,
   return S_ISREG(info.st_mode) && info.st_size > 0 ? 1 : -1;
 }
 static int pinned_texture(char out[512], const char *origin,
-                          const char *request) {
+                          const char *request, DdGameRoot *game_root) {
   int found = *origin ? disk_texture(out, origin, request) : 0;
   if (found)
     return found;
@@ -51,12 +51,17 @@ static int pinned_texture(char out[512], const char *origin,
     return -1;
   /* Official DLC augments the baseline. Other user Mods must not supply
    * missing textures for a different, independently selected skin entry. */
-  for (unsigned i = count; i-- > 0;) {
-    const char *root = alternate_root(device, i);
-    if (root && !strncmp(root, "dlc/", 4)) {
-      found = disk_texture(out, root, request);
-      if (found)
-        return found;
+  if (count) {
+    const char *cwd = cached_game_root(game_root);
+    for (unsigned i = count; i-- > 0;) {
+      const char *root = alternate_root(device, i);
+      if (!root || !memchr(root, 0, 512))
+        return -1;
+      if (*root && palette_official_source(root, cwd)) {
+        found = disk_texture(out, root, request);
+        if (found)
+          return found;
+      }
     }
   }
   return disk_texture(out, "", request);
@@ -73,7 +78,7 @@ static int record_palette(RigPlan *plan, const char *key, const char *actual) {
   for (size_t i = 0; i < plan->count; ++i)
     if (!strcmp(plan->entries[i].key, key)) {
       if (*plan->entries[i].palette &&
-          strcmp(plan->entries[i].palette, directory)) {
+          !palette_path_equal(plan->entries[i].palette, directory)) {
         dprintf(2, "DD_RIG_TEXTURE_SOURCE_CONFLICT rig=%s\n", key);
         return 0;
       }
@@ -101,7 +106,7 @@ static int mod_class(const char *hero, void *device, unsigned roots) {
       return -1;
     if (!*root || !palette_official_source(root, cwd))
       continue;
-    if (!path_join(path, sizeof(path), root, hero))
+    if (!join_root_path(path, sizeof(path), root, hero))
       return -1;
     if (!stat(path, &info))
       return S_ISDIR(info.st_mode) ? 0 : -1;
@@ -176,14 +181,14 @@ static int class_rig_layer(RigPlan *plan, const char *origin,
                            unsigned roots) {
   NativeFileMatch files = {0};
   char directory[1024];
-  int valid =
-      path_join(directory, sizeof(directory), origin ? origin : "", relative) &&
-      append_rig_names(&files, directory);
+  int valid = join_root_path(directory, sizeof(directory), origin ? origin : "",
+                             relative) &&
+              append_rig_names(&files, directory);
   if (!origin) {
     for (unsigned i = 0; valid && i < roots; ++i) {
       const char *root = alternate_root(device, i);
       valid = root && memchr(root, 0, 512) &&
-              path_join(directory, sizeof(directory), root, relative) &&
+              join_root_path(directory, sizeof(directory), root, relative) &&
               append_rig_names(&files, directory);
     }
   }
@@ -193,7 +198,7 @@ static int class_rig_layer(RigPlan *plan, const char *origin,
     char request[512], actual[512], key[513], atlas[512];
     valid = path_join(request, sizeof(request), relative, *file);
     if (valid)
-      valid = origin ? path_join(actual, sizeof(actual), origin, request)
+      valid = origin ? join_root_path(actual, sizeof(actual), origin, request)
                      : mounted_path(actual, storage, request) == 1;
     if (valid)
       valid = snprintf(key, sizeof(key), ">%s", actual) < (int)sizeof(key) &&
@@ -208,7 +213,7 @@ static int class_rig_layer(RigPlan *plan, const char *origin,
 static int rig_from_origin(const char *key, const char *origin,
                            const char *hero) {
   char prefix[1024];
-  if (!*origin || !path_join(prefix, sizeof(prefix), origin, hero) ||
+  if (!*origin || !join_root_path(prefix, sizeof(prefix), origin, hero) ||
       !path_join(prefix, sizeof(prefix), prefix, "/"))
     return 0;
   size_t length = strlen(prefix);
@@ -300,7 +305,8 @@ static int class_rig_plan(const char *skin, const char *origin,
       valid = length >= suffix &&
               snprintf(directory, sizeof(directory), ">%.*s",
                        (int)(length - suffix), actual) < (int)sizeof(directory);
-      if (valid && *entry->palette && strcmp(entry->palette, directory))
+      if (valid && *entry->palette &&
+          !palette_path_equal(entry->palette, directory))
         valid = 0; /* A native state has one texture directory for its atlas. */
       if (valid)
         valid = dd_copy(entry->palette, sizeof(entry->palette), directory);
@@ -360,19 +366,27 @@ static const Route *runtime_route(const char *skin, const char *origin,
     }
   }
   NativeFileMatch files = {0};
+  DdGameRoot game_root;
+  game_root.state = 0;
+  void *device = alternate_count ? data_device() : NULL;
+  unsigned roots = device ? alternate_count(device) : 0;
   int valid = 1;
   if (!origin)
     match_files(&files, 1, palette, ".*\\.(png|PNG|tga|TGA)", 0, 0, 2);
   else {
     valid = append_palette_files(&files, origin, palette) &&
-            append_palette_files(&files, "", palette);
-    void *device = alternate_count ? data_device() : NULL;
-    unsigned roots = device ? alternate_count(device) : 0;
-    valid = valid && roots != UINT_MAX;
-    for (unsigned i = roots; valid && i-- > 0;) {
-      const char *root = alternate_root(device, i);
-      if (root && !strncmp(root, "dlc/", 4))
-        valid = append_palette_files(&files, root, palette);
+            append_palette_files(&files, "", palette) && roots != UINT_MAX;
+    if (valid && roots) {
+      const char *cwd = cached_game_root(&game_root);
+      for (unsigned i = roots; valid && i-- > 0;) {
+        const char *root = alternate_root(device, i);
+        if (!root || !memchr(root, 0, 512)) {
+          valid = 0;
+          break;
+        }
+        if (*root && palette_official_source(root, cwd))
+          valid = append_palette_files(&files, root, palette);
+      }
     }
   }
   size_t count = 0;
@@ -390,7 +404,7 @@ static const Route *runtime_route(const char *skin, const char *origin,
     char pinned[512], explicit_key[513];
     const char *lookup = request;
     if (origin) {
-      if (pinned_texture(pinned, origin, request) != 1 ||
+      if (pinned_texture(pinned, origin, request, &game_root) != 1 ||
           snprintf(explicit_key, sizeof(explicit_key), ">%s", pinned) >=
               (int)sizeof(explicit_key)) {
         valid = 0;
@@ -403,6 +417,27 @@ static const Route *runtime_route(const char *skin, const char *origin,
       break;
     }
     int found = source_rigs(skin, file, actual, &candidates);
+    if (!found && origin && roots) {
+      /* Official DLC heroes and DLC-added actions keep baseline rigs under
+       * their official dlc/ root rather than the base heroes/ directory. */
+      const char *cwd = cached_game_root(&game_root);
+      for (unsigned r = roots; !found && r-- > 0;) {
+        const char *dlc = alternate_root(device, r);
+        if (!dlc || !memchr(dlc, 0, 512)) {
+          found = -1;
+          break;
+        }
+        if (!*dlc || !palette_official_source(dlc, cwd))
+          continue;
+        char dlc_anim[512];
+        if (!join_root_path(dlc_anim, sizeof(dlc_anim), dlc, hero) ||
+            !path_join(dlc_anim, sizeof(dlc_anim), dlc_anim, "/anim")) {
+          found = -1;
+          break;
+        }
+        found = matching_rigs(dlc_anim, file, &candidates);
+      }
+    }
     if (found < 0) {
       dprintf(2, "DD_RIG_FILE_REFUSED skin=%s file=%s source=%s\n", skin, file,
               actual);

@@ -205,6 +205,38 @@ class SkinCycleTest(unittest.TestCase):
             texture("mods/skin", "B", "walk.png")
             self.run_fixture(command, root, (1, 1), "CLASS_FALLBACK_REFUSED_OK")
 
+    def run_default_slot_mod(self, windows):
+        for mode in (0, 1, 2):
+            with tempfile.TemporaryDirectory(prefix="dd-default-slot-") as directory:
+                root = Path(directory)
+                default_leaf = "alpha_a" if (windows and mode == 1) else "alpha_A"
+                entries = [
+                    ("mods/default_mod", default_leaf, True),
+                    ("", "alpha_B", False),
+                    ("mods/extra_mod", "alpha_E", True),
+                ]
+                for origin, leaf, with_portrait in entries:
+                    skin = root / origin / f"heroes/alpha/{leaf}"
+                    anim = skin / "anim"
+                    anim.mkdir(parents=True)
+                    (anim / "idle.png").write_bytes(b"own synthetic texture")
+                    (anim / "alpha.sprite.idle.skel").write_bytes(b"own synthetic skeleton")
+                    (anim / "alpha.sprite.idle.atlas").write_text(
+                        "idle.png\nsize: 8,8\nformat: RGBA8888\nregion\n  rotate: false\n"
+                    )
+                    if with_portrait:
+                        (skin / "alpha_portrait_roster.png").write_bytes(origin.encode())
+                command = self.compile_fixture(root, windows, "default_slot_mod_fixture.c")
+                for hide in (0, 1):
+                    with self.subTest(windows=windows, mode=mode, hide=hide):
+                        self.run_fixture(command, root, (mode, hide), "DEFAULT_SLOT_MOD_OK")
+
+    def test_linux_default_slot_mod_cycles(self):
+        self.run_default_slot_mod(False)
+
+    def test_windows_default_slot_mod_cycles(self):
+        self.run_default_slot_mod(True)
+
     def test_linux_skin_cycles(self):
         self.run_cycle(False)
 

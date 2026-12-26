@@ -336,12 +336,13 @@ static int source_rigs(const char *skin, const char *file, const char *full,
       !path_join(tail, sizeof(tail), tail, file))
     return -1;
   size_t n = strlen(full), length = strlen(tail);
-  if (n < length || strcmp(full + n - length, tail) ||
+  if (n < length || !palette_path_equal(full + n - length, tail) ||
       n - length >= sizeof(origin))
     return -1;
   memcpy(origin, full, n - length);
   origin[n - length] = 0;
-  if (*origin && origin[strlen(origin) - 1] != '/')
+  if (*origin &&
+      palette_path_char((unsigned char)origin[strlen(origin) - 1]) != '/')
     return -1;
   const char *separator = strchr(skin + 7, '/');
   if (!separator || (size_t)(separator - skin) >= sizeof(hero))

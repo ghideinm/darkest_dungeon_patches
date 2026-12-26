@@ -172,7 +172,7 @@ static void textures(void *view, const char *directory) {
   char expected[512];
   assert(snprintf(expected, sizeof(expected), ">%salpha.sprite.idle.skel",
                   directory + 1) < (int)sizeof(expected));
-  assert(!strcmp(key, expected));
+  assert(palette_path_equal(key, expected));
   ++textured;
 }
 static void apply(void *target, int index) {
