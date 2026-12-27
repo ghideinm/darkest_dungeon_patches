@@ -1,6 +1,6 @@
 [project]
 name = "darkest-dungeon-patches"
-version = "1.2.3"
+version = "1.2.4"
 description = "Build and deployment tools for native Darkest Dungeon patches"
 requires-python = ">=3.10"
 dependencies = []

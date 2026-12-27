@@ -1,6 +1,6 @@
 {
   "name": "darkest_dungeon_patches",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "private": true,
   "description": "Native Linux and Windows engine patches for Darkest Dungeon",
   "scripts": {

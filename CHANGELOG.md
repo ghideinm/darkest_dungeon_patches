@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.4] - 2026-12-27
+
+### Added
+- Steam Workshop VDF generator (`manage.py render_workshop_vdf`) and approval-gated `publish-steam` release job.
+- Deterministic ZIP release bundles with fixed timestamps and normalized POSIX permissions.
+
+### Changed
+- Restructured player-facing `README.md`, `README.en.md`, `workshop/project.xml`, and distributed INI comments for clearer installation and troubleshooting.
+- Standardized bilingual GitHub Issue templates with automatic `Type` (`Bug` / `Feature`) and default assignee.
+- Cached runtime skeleton routes (keyed by live catalog signature), per-directory `.atlas` parses (`O(P + S)`), roster portrait lookup states, and catalog `game_root` lookups to eliminate stutter when opening hero panels or cycling skins (#3).
+
+### Fixed
+- Preserved modded default skin slots (`hero_A`–`hero_D`) when official-skin masking (`hide_vanilla_skins=1`) is enabled, including Windows delayed DLL loading fallback, case-insensitive directory names, official DLC baseline rig/texture fallback, and consistent highest-priority Mod ownership regardless of the masking switch (#2).
+
 ## [1.2.3] - 2026-12-13
 
 ### Added
@@ -71,7 +85,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 - Initial cross-platform release with Linux x86-64 (`LD_PRELOAD`) and experimental Windows x64 engine patches: expanded resource read buffers, native-resolution canvas, and unique-signature-based runtime skin skeleton routing.
 
-[Unreleased]: https://github.com/ghideinm/darkest_dungeon_patches/compare/v1.2.3...HEAD
+[Unreleased]: https://github.com/ghideinm/darkest_dungeon_patches/compare/v1.2.4...HEAD
+[1.2.4]: https://github.com/ghideinm/darkest_dungeon_patches/compare/v1.2.3...v1.2.4
 [1.2.3]: https://github.com/ghideinm/darkest_dungeon_patches/compare/v1.2.2...v1.2.3
 [1.2.2]: https://github.com/ghideinm/darkest_dungeon_patches/compare/v1.2.1...v1.2.2
 [1.2.1]: https://github.com/ghideinm/darkest_dungeon_patches/compare/v1.2.0...v1.2.1

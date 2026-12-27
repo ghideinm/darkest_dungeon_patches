@@ -7,7 +7,7 @@
   <ModDataPath>./</ModDataPath>
   <Title>暗黑地牢引擎补丁 | Darkest Dungeon Patches</Title>
   <Language>schinese</Language>
-  <UpdateDetails>v1.2.3：换肤循环自动跳过不可用条目；支持原生回退角色显式换肤恢复与预览 idle 动画校验；完善 MIT 开源协议、双语文档与发布校验。</UpdateDetails>
+  <UpdateDetails>v1.2.4：修复占用原版默认皮肤位的皮肤 Mod 被误屏蔽问题（兼容 Windows 延迟加载与大小写目录及官方 DLC 职业骨架兜底）；大幅优化点击角色打开面板与换肤时的重复扫盘卡顿。</UpdateDetails>
   <Visibility>public</Visibility>
   <UploadMode>direct_upload</UploadMode>
   <VersionMajor>1</VersionMajor>
@@ -58,7 +58,7 @@ Windows 端默认开启全部三项功能，直接编辑与 [code]dd_engine_patc
 [b]从旧版 Windows 补丁迁移：[/b]改用方式一前，请退出游戏并清理旧版 [code]dd_engine_patch.asi[/code]、旧 [code]win64/[/code] 下的副本与仅属本补丁的 [code]winmm.dll[/code]/[code]winmm.ini[/code]，恢复曾经由旧启动器修改过的 Steam 启动选项（[code]DDModLoader[/code] 安装的 [code]dbghelp.dll[/code] 保留）；自己修改过的 [code]dd_engine_patch.ini[/code] 可保留放到新版 DLL 同级。
 
 [h1]下载、源码与反馈[/h1]
-[url=https://github.com/ghideinm/darkest_dungeon_patches/releases/tag/v1.2.3]v1.2.3 发布包（GitHub Releases）[/url]
+[url=https://github.com/ghideinm/darkest_dungeon_patches/releases/tag/v1.2.4]v1.2.4 发布包（GitHub Releases）[/url]
 [url=https://space.bilibili.com/398692528][img]https://static.hdslb.com/images/favicon.png[/img][/url] [url=https://space.bilibili.com/398692528]作者 B站主页[/url]
 [url=https://github.com/ghideinm/darkest_dungeon_patches][img]https://github.githubassets.com/favicons/favicon.png[/img][/url] [url=https://github.com/ghideinm/darkest_dungeon_patches]GitHub 项目、源码与 Bug 反馈[/url]
 
