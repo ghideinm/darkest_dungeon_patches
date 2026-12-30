@@ -41,6 +41,32 @@ static int windows_plan_edit(DdWindowsPatches *plan, void *address,
   memcpy(edit->after, replacement, length);
   return 1;
 }
+static _Noreturn void windows_fail_stop(void) {
+  /* Never resume suspended peers or enter UCRT exit locks under loader lock. */
+  (void)TerminateProcess(GetCurrentProcess(), 125);
+  __builtin_trap();
+}
+static size_t windows_page_index(const DdWindowsPatches *plan, void *address) {
+  size_t index = 0;
+  while (index < plan->page_count && plan->pages[index].address != address)
+    ++index;
+  return index;
+}
+static int windows_edit_pages_ok(const DdWindowsPatches *plan,
+                                 const DdWindowsEdit *edit,
+                                 const unsigned char *page_ok) {
+  uintptr_t mask = ~((uintptr_t)plan->page_size - 1);
+  uintptr_t first = (uintptr_t)edit->address & mask;
+  uintptr_t last = ((uintptr_t)edit->address + edit->length - 1) & mask;
+  for (uintptr_t page = first;; page += plan->page_size) {
+    size_t j = windows_page_index(plan, (void *)page);
+    if (j == plan->page_count || !page_ok[j])
+      return 0;
+    if (page == last)
+      break;
+  }
+  return 1;
+}
 static int windows_restore_pages(const DdWindowsPatches *plan, size_t count) {
   int valid = 1;
   for (size_t i = 0; i < count; ++i) {
@@ -55,16 +81,17 @@ static int windows_write_plan(DdWindowsPatches *plan) {
   SYSTEM_INFO info;
   GetSystemInfo(&info);
   plan->page_size = info.dwPageSize;
+  if (plan->page_size < 16 || (plan->page_size & (plan->page_size - 1)))
+    return 0;
+  plan->page_count = 0;
   /* Several hooks share a page. Save and restore its protection only once. */
+  uintptr_t mask = ~((uintptr_t)plan->page_size - 1);
   for (size_t i = 0; i < plan->count; ++i) {
     const DdWindowsEdit *edit = plan->edits + i;
-    uintptr_t first = (uintptr_t)edit->address & ~(plan->page_size - 1);
-    uintptr_t last =
-        ((uintptr_t)edit->address + edit->length - 1) & ~(plan->page_size - 1);
+    uintptr_t first = (uintptr_t)edit->address & mask;
+    uintptr_t last = ((uintptr_t)edit->address + edit->length - 1) & mask;
     for (uintptr_t page = first;; page += plan->page_size) {
-      size_t j = 0;
-      while (j < plan->page_count && plan->pages[j].address != (void *)page)
-        ++j;
+      size_t j = windows_page_index(plan, (void *)page);
       if (j == plan->page_count) {
         if (j == DD_WINDOWS_PAGES)
           return 0;
@@ -78,7 +105,8 @@ static int windows_write_plan(DdWindowsPatches *plan) {
     DdWindowsPage *page = plan->pages + i;
     if (!VirtualProtect(page->address, plan->page_size, PAGE_EXECUTE_READWRITE,
                         &page->protection)) {
-      (void)windows_restore_pages(plan, i);
+      if (!windows_restore_pages(plan, i))
+        windows_fail_stop();
       return 0;
     }
   }
@@ -94,21 +122,31 @@ static int windows_write_plan(DdWindowsPatches *plan) {
   if (valid && windows_restore_pages(plan, plan->page_count))
     return 1;
   /* An initialization failure must not leave resource and rig hooks mixed. */
-  int writable = 1;
+  unsigned char page_ok[DD_WINDOWS_PAGES] = {0};
+  int rollback_ok = 1;
   for (size_t i = 0; i < plan->page_count; ++i) {
     DWORD ignored;
-    if (!VirtualProtect(plan->pages[i].address, plan->page_size,
-                        PAGE_EXECUTE_READWRITE, &ignored))
-      writable = 0;
+    if (VirtualProtect(plan->pages[i].address, plan->page_size,
+                       PAGE_EXECUTE_READWRITE, &ignored))
+      page_ok[i] = 1;
+    else
+      rollback_ok = 0;
   }
-  if (writable)
-    for (size_t i = 0; i < plan->count; ++i) {
-      const DdWindowsEdit *edit = plan->edits + i;
-      memcpy(edit->address, edit->before, edit->length);
-      (void)FlushInstructionCache(GetCurrentProcess(), edit->address,
-                                  edit->length);
+  for (size_t i = 0; i < plan->count; ++i) {
+    const DdWindowsEdit *edit = plan->edits + i;
+    if (!windows_edit_pages_ok(plan, edit, page_ok)) {
+      rollback_ok = 0;
+      continue;
     }
-  (void)windows_restore_pages(plan, plan->page_count);
+    memcpy(edit->address, edit->before, edit->length);
+    if (!FlushInstructionCache(GetCurrentProcess(), edit->address,
+                               edit->length) ||
+        memcmp(edit->address, edit->before, edit->length))
+      rollback_ok = 0;
+  }
+  int restored = windows_restore_pages(plan, plan->page_count);
+  if (!rollback_ok || !restored)
+    windows_fail_stop();
   return 0;
 }
 

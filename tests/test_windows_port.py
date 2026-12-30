@@ -454,6 +454,7 @@ int wmain(void) {
                     "signature",
                     "guard",
                     "rollback",
+                    "rollback_fatal",
                     "render_disabled",
                     "swap_guard",
                 ):
@@ -515,6 +516,97 @@ static BOOL fault_protect(void *address,SIZE_T length,DWORD protect,DWORD *previ
                                 + str(COMMON_NATIVE / "skin_rig_patch.c")
                                 + '"\n'
                             )
+                        elif case == "rollback_fatal":
+                            page0 = fixture.symbols["RESOURCE_0"] & ~4095
+                            page1 = fixture.symbols["HOOK_PREVIEW"] & ~4095
+                            self.assertNotEqual(page0, page1)
+                            source = root / "fault_fatal.c"
+                            source.write_text(
+                                f"""#include <windows.h>
+#include <stdint.h>
+#include <string.h>
+static int fault_phase;
+static int page0_restore_failed;
+static int page0_rollback_rwx_failed;
+static int page1_rollback_rwx_ok;
+static int page1_restored_ok;
+static int resumed_before_terminate;
+static BOOL fault_protect(void *address, SIZE_T length, DWORD protect, DWORD *previous) {{
+  unsigned char *image = (void *)GetModuleHandleW(NULL);
+  void *page0 = image + {page0};
+  void *page1 = image + {page1};
+  uint32_t value;
+  memcpy(&value, image + {fixture.symbols["RESOURCE_0"] + 1}, 4);
+  if (address == page0 && value == 0x2000000U) {{
+    if (!fault_phase && protect == PAGE_EXECUTE_READ) {{
+      fault_phase = 1;
+      page0_restore_failed = 1;
+      SetLastError(ERROR_ACCESS_DENIED);
+      return FALSE;
+    }}
+    if (fault_phase) {{
+      if (protect == PAGE_EXECUTE_READWRITE)
+        page0_rollback_rwx_failed = 1;
+      SetLastError(ERROR_ACCESS_DENIED);
+      return FALSE;
+    }}
+  }}
+  BOOL ok = VirtualProtect(address, length, protect, previous);
+  if (fault_phase && address == page1 && ok) {{
+    if (protect == PAGE_EXECUTE_READWRITE)
+      page1_rollback_rwx_ok = 1;
+    else if (protect == PAGE_EXECUTE_READ && page1_rollback_rwx_ok)
+      page1_restored_ok = 1;
+  }}
+  return ok;
+}}
+static DWORD fault_resume(HANDLE thread) {{
+  resumed_before_terminate = 1;
+  return ResumeThread(thread);
+}}
+static BOOL fault_terminate(HANDLE process, UINT code) {{
+  unsigned char *image = (void *)GetModuleHandleW(NULL);
+  uint32_t page0_cap;
+  memcpy(&page0_cap, image + {fixture.symbols["RESOURCE_0"] + 1}, 4);
+  int page1_before_ok =
+      image[{fixture.symbols["HOOK_PREVIEW"]}] == 0x40 &&
+      image[{fixture.symbols["HOOK_TEXTURE"]}] == 0x48 &&
+      image[{fixture.symbols["FULL_PATH"]}] == 0x48;
+  MEMORY_BASIC_INFORMATION info;
+  int page1_rx = VirtualQuery(image + {fixture.symbols["HOOK_PREVIEW"]}, &info, sizeof(info)) &&
+                 info.Protect == PAGE_EXECUTE_READ;
+  HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+  DWORD written;
+  if (process == GetCurrentProcess() && code == 125 &&
+      page0_restore_failed && page0_rollback_rwx_failed &&
+      page1_rollback_rwx_ok && page1_restored_ok &&
+      page0_cap == 0x2000000U && page1_before_ok && page1_rx &&
+      !resumed_before_terminate) {{
+    static const char ok[] = "OWN_ROLLBACK_FATAL_OK\\n";
+    if (out && out != INVALID_HANDLE_VALUE)
+      (void)WriteFile(out, ok, (DWORD)(sizeof(ok) - 1), &written, NULL);
+  }} else if (out && out != INVALID_HANDLE_VALUE) {{
+    char bad[] = "OWN_ROLLBACK_FATAL_BAD 0000000000\\n";
+    bad[23] = process == GetCurrentProcess() ? '1' : '0';
+    bad[24] = code == 125 ? '1' : '0';
+    bad[25] = page0_restore_failed ? '1' : '0';
+    bad[26] = page0_rollback_rwx_failed ? '1' : '0';
+    bad[27] = page1_rollback_rwx_ok ? '1' : '0';
+    bad[28] = page1_restored_ok ? '1' : '0';
+    bad[29] = page0_cap == 0x2000000U ? '1' : '0';
+    bad[30] = page1_before_ok ? '1' : '0';
+    bad[31] = page1_rx ? '1' : '0';
+    bad[32] = !resumed_before_terminate ? '1' : '0';
+    (void)WriteFile(out, bad, (DWORD)(sizeof(bad) - 1), &written, NULL);
+  }}
+  return TerminateProcess(process, code);
+}}
+#define VirtualProtect fault_protect
+#define ResumeThread fault_resume
+#define TerminateProcess fault_terminate
+#include "{(COMMON_NATIVE / "skin_rig_patch.c").as_posix()}"
+"""
+                            )
                         subprocess.run(
                             [*common, "-shared", str(source), "-lm", "-o", str(library)], check=True
                         )
@@ -533,6 +625,16 @@ static BOOL fault_protect(void *address,SIZE_T length,DWORD protect,DWORD *previ
                             text=True,
                             timeout=60,
                         )
+                        if case == "rollback_fatal":
+                            self.assertEqual(result.returncode, 125, result.stdout + result.stderr)
+                            self.assertIn(
+                                "OWN_ROLLBACK_FATAL_OK",
+                                result.stdout,
+                                result.stdout + result.stderr,
+                            )
+                            self.assertNotIn("OWN_DLL_FIXTURE_OK", result.stdout)
+                            self.assertFalse(list(module_dir.glob("*.log")))
+                            continue
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                         self.assertIn("OWN_DLL_FIXTURE_OK", result.stdout)
                         if case == "configured":
