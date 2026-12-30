@@ -82,9 +82,10 @@ static bool windows_full_path(void *storage, int mount, const char *request,
       !memchr(info + DD_WIN_QUERY_PATH_OFFSET, 0, 512))
     return false;
   const char *actual = (const char *)info + DD_WIN_QUERY_PATH_OFFSET;
-  if (strlen(actual) >= capacity)
+  size_t len = strlen(actual);
+  if (len >= capacity)
     return false;
-  strcpy(out, actual);
+  memcpy(out, actual, len + 1);
   for (char *p = out; *p; ++p)
     if (*p == '\\')
       *p = '/';
