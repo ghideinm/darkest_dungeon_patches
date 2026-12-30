@@ -7,8 +7,10 @@
 static int append_palette_files(NativeFileMatch *files, const char *origin,
                                 const char *palette) {
   char directory[1024];
-  if (!join_root_path(directory, sizeof(directory), origin, palette))
+  if (!join_root_path(directory, sizeof(directory), origin, palette)) {
+    dprintf(2, "DD_RIG_TEXTURE_PATH_REFUSED reason=too_long\n");
     return 0;
+  }
   DIR *dir = opendir(directory);
   if (!dir)
     return errno == ENOENT;
@@ -17,9 +19,14 @@ static int append_palette_files(NativeFileMatch *files, const char *origin,
   while ((entry = readdir(dir))) {
     if (!image_name(entry->d_name))
       continue;
+    if (strlen(entry->d_name) >= sizeof(*files->begin)) {
+      dprintf(2, "DD_RIG_TEXTURE_PATH_REFUSED reason=too_long\n");
+      valid = 0;
+      break;
+    }
     size_t count = files->begin ? (size_t)(files->end - files->begin) : 0, i;
     for (i = 0; i < count; ++i)
-      if (!strcmp(files->begin[i], entry->d_name))
+      if (palette_path_equal(files->begin[i], entry->d_name))
         break;
     if (i < count)
       continue;
@@ -33,12 +40,18 @@ static int append_palette_files(NativeFileMatch *files, const char *origin,
 }
 static int disk_texture(char out[512], const char *origin,
                         const char *request) {
-  if (!join_root_path(out, 512, origin, request))
+  if (!join_root_path(out, 512, origin, request)) {
+    dprintf(2, "DD_RIG_TEXTURE_PATH_REFUSED reason=too_long\n");
     return -1;
+  }
   struct stat info;
   if (stat(out, &info))
     return errno == ENOENT ? 0 : -1;
   return S_ISREG(info.st_mode) && info.st_size > 0 ? 1 : -1;
+}
+static const char *resolve_game_root(const char *known_root,
+                                     DdGameRoot *lazy_root) {
+  return (known_root && *known_root) ? known_root : cached_game_root(lazy_root);
 }
 static int pinned_texture(char out[512], const char *origin,
                           const char *request, const char *known_root,
@@ -53,7 +66,9 @@ static int pinned_texture(char out[512], const char *origin,
   /* Official DLC augments the baseline. Other user Mods must not supply
    * missing textures for a different, independently selected skin entry. */
   if (count) {
-    const char *cwd = known_root ? known_root : cached_game_root(lazy_root);
+    const char *cwd = resolve_game_root(known_root, lazy_root);
+    if (!*cwd)
+      return -1;
     for (unsigned i = count; i-- > 0;) {
       const char *root = alternate_root(device, i);
       if (!root || !memchr(root, 0, 512))
@@ -69,13 +84,19 @@ static int pinned_texture(char out[512], const char *origin,
 }
 static int record_palette(RigPlan *plan, const char *key, const char *actual) {
   const char *slash = strrchr(actual, '/');
-  if (!slash || strlen(actual) + 1 >= 256)
+  if (!slash)
     return 0;
   char directory[512];
-  int n = snprintf(directory, sizeof(directory), ">%.*s/",
-                   (int)(slash - actual), actual);
-  if (n < 0 || (size_t)n >= sizeof(directory))
+  size_t prefix = (size_t)(slash - actual);
+  if (prefix > sizeof(directory) - 3) {
+    dprintf(2, "DD_RIG_TEXTURE_PATH_REFUSED reason=too_long\n");
     return 0;
+  }
+  int n = snprintf(directory, sizeof(directory), ">%.*s/", (int)prefix, actual);
+  if (n < 0 || (size_t)n >= sizeof(directory)) {
+    dprintf(2, "DD_RIG_TEXTURE_PATH_REFUSED reason=too_long\n");
+    return 0;
+  }
   for (size_t i = 0; i < plan->count; ++i)
     if (!strcmp(plan->entries[i].key, key)) {
       if (*plan->entries[i].palette &&
@@ -83,7 +104,7 @@ static int record_palette(RigPlan *plan, const char *key, const char *actual) {
         dprintf(2, "DD_RIG_TEXTURE_SOURCE_CONFLICT rig=%s\n", key);
         return 0;
       }
-      memcpy(plan->entries[i].palette, directory, strlen(directory) + 1);
+      memcpy(plan->entries[i].palette, directory, (size_t)n + 1);
       return 1;
     }
   return 0;
@@ -92,35 +113,32 @@ static int record_palette(RigPlan *plan, const char *key, const char *actual) {
  * isolation. Only a class supplied by user Mods needs a mounted Mod baseline.
  */
 static int mod_class(const char *hero, void *device, unsigned roots,
-                     const char *known_root) {
+                     const char *known_root, DdGameRoot *lazy_root) {
   struct stat info;
   if (!stat(hero, &info))
     return S_ISDIR(info.st_mode) ? 0 : -1;
   if (errno != ENOENT)
     return -1;
-  char cwd_buf[4096];
-  const char *cwd = known_root;
-  if (cwd) {
+  if (roots) {
+    const char *cwd = resolve_game_root(known_root, lazy_root);
     if (!*cwd)
       return -1;
-  } else {
-    if (!getcwd(cwd_buf, sizeof(cwd_buf)))
-      return -1;
-    cwd = cwd_buf;
-  }
-  for (unsigned i = 0; i < roots; ++i) {
-    const char *root = alternate_root(device, i);
-    char path[1024];
-    if (!root || !memchr(root, 0, 512))
-      return -1;
-    if (!*root || !palette_official_source(root, cwd))
-      continue;
-    if (!join_root_path(path, sizeof(path), root, hero))
-      return -1;
-    if (!stat(path, &info))
-      return S_ISDIR(info.st_mode) ? 0 : -1;
-    if (errno != ENOENT)
-      return -1;
+    for (unsigned i = 0; i < roots; ++i) {
+      const char *root = alternate_root(device, i);
+      char path[1024];
+      if (!root || !memchr(root, 0, 512))
+        return -1;
+      if (!*root || !palette_official_source(root, cwd))
+        continue;
+      if (!join_root_path(path, sizeof(path), root, hero)) {
+        dprintf(2, "DD_RIG_PATH_REFUSED reason=too_long\n");
+        return -1;
+      }
+      if (!stat(path, &info))
+        return S_ISDIR(info.st_mode) ? 0 : -1;
+      if (errno != ENOENT)
+        return -1;
+    }
   }
   return 1;
 }
@@ -138,6 +156,12 @@ static int append_rig_names(NativeFileMatch *files, const char *directory) {
         strstr(entry->d_name, ".rig_vanilla.") ||
         strstr(entry->d_name, ".sprite.rig_"))
       continue;
+    if (length >= sizeof(*files->begin)) {
+      dprintf(2, "DD_RIG_PATH_REFUSED directory=%s file=%s reason=too_long\n",
+              directory, entry->d_name);
+      valid = 0;
+      break;
+    }
     size_t count = files->begin ? (size_t)(files->end - files->begin) : 0, i;
     for (i = 0; i < count; ++i)
       if (!strcmp(files->begin[i], entry->d_name))
@@ -166,8 +190,11 @@ static int rig_atlas(char atlas[512], const char *key) {
       (uint64_t)info.st_size > dd_rig_file_limit())
     return 0;
   int n = snprintf(atlas, 512, "%.*s.atlas", (int)length - 6, key + 1);
-  return n > 0 && n < 512 && !stat(atlas, &info) && S_ISREG(info.st_mode) &&
-         info.st_size > 0;
+  if (n < 0 || n >= 512) {
+    dprintf(2, "DD_RIG_PATH_REFUSED key=%s reason=too_long\n", key);
+    return 0;
+  }
+  return !stat(atlas, &info) && S_ISREG(info.st_mode) && info.st_size > 0;
 }
 /* Native path lookup is authoritative for mounted-root precedence. Directory
  * enumeration below only discovers possible names, never picks a provider. */
@@ -191,30 +218,49 @@ static int class_rig_layer(RigPlan *plan, const char *origin,
   NativeFileMatch files = {0};
   char directory[1024];
   int valid = join_root_path(directory, sizeof(directory), origin ? origin : "",
-                             relative) &&
-              append_rig_names(&files, directory);
+                             relative);
+  if (!valid)
+    dprintf(2, "DD_RIG_PATH_REFUSED directory=%s reason=too_long\n", relative);
+  else
+    valid = append_rig_names(&files, directory);
   if (!origin) {
     for (unsigned i = 0; valid && i < roots; ++i) {
       const char *root = alternate_root(device, i);
-      valid = root && memchr(root, 0, 512) &&
-              join_root_path(directory, sizeof(directory), root, relative) &&
-              append_rig_names(&files, directory);
+      if (!root || !memchr(root, 0, 512)) {
+        valid = 0;
+        break;
+      }
+      if (!join_root_path(directory, sizeof(directory), root, relative)) {
+        dprintf(2, "DD_RIG_PATH_REFUSED directory=%s reason=too_long\n",
+                relative);
+        valid = 0;
+        break;
+      }
+      valid = append_rig_names(&files, directory);
     }
   }
   for (char (*file)[256] = files.begin; valid && file != files.end; ++file) {
     if (has_rig_leaf(plan, *file))
       continue;
     char request[512], actual[512], key[513], atlas[512];
-    valid = path_join(request, sizeof(request), relative, *file);
-    if (valid)
-      valid = origin ? join_root_path(actual, sizeof(actual), origin, request)
-                     : mounted_path(actual, storage, request) == 1;
-    if (valid)
-      valid = snprintf(key, sizeof(key), ">%s", actual) < (int)sizeof(key) &&
-              rig_atlas(atlas, key) && add_rig_key(plan, key);
+    int too_long = !path_join(request, sizeof(request), relative, *file);
+    if (!too_long) {
+      if (origin)
+        too_long = !join_root_path(actual, sizeof(actual), origin, request);
+      else
+        valid = mounted_path(actual, storage, request) == 1;
+    }
+    if (!too_long && valid) {
+      int key_len = snprintf(key, sizeof(key), ">%s", actual);
+      too_long = key_len < 0 || (size_t)key_len >= sizeof(key);
+    }
+    if (too_long)
+      valid = 0;
+    else if (valid)
+      valid = rig_atlas(atlas, key) && add_rig_key(plan, key);
     if (!valid)
-      dprintf(2, "DD_RIG_CLASS_FALLBACK_REFUSED action=%s directory=%s\n",
-              *file, relative);
+      dprintf(2, "DD_RIG_CLASS_FALLBACK_REFUSED action=%s directory=%s%s\n",
+              *file, relative, too_long ? " reason=too_long" : "");
   }
   free(files.begin);
   return valid;
@@ -238,8 +284,10 @@ static int class_texture(char actual[512], const char *origin, const char *hero,
                          const char *palette, const char *page, const char *key,
                          void *storage, const SkinCatalog *catalog) {
   char request[512];
-  if (!path_join(request, sizeof(request), palette, page))
+  if (!path_join(request, sizeof(request), palette, page)) {
+    dprintf(2, "DD_RIG_TEXTURE_PATH_REFUSED reason=too_long\n");
     return -1;
+  }
   int found = disk_texture(actual, origin, request);
   if (found)
     return found;
@@ -256,8 +304,10 @@ static int class_texture(char actual[512], const char *origin, const char *hero,
         continue;
       char directory[512];
       if (!path_join(directory, sizeof(directory), entry->skin, "/anim/") ||
-          !path_join(request, sizeof(request), directory, page))
+          !path_join(request, sizeof(request), directory, page)) {
+        dprintf(2, "DD_RIG_TEXTURE_PATH_REFUSED reason=too_long\n");
         return -1;
+      }
       found = mounted_path(actual, storage, request);
       if (found)
         return found;
@@ -311,14 +361,24 @@ static int class_rig_plan(const char *skin, const char *origin,
         continue;
       ++found;
       size_t length = strlen(actual), suffix = strlen(page);
-      valid = length >= suffix &&
-              snprintf(directory, sizeof(directory), ">%.*s",
-                       (int)(length - suffix), actual) < (int)sizeof(directory);
-      if (valid && *entry->palette &&
-          !palette_path_equal(entry->palette, directory))
+      if (length < suffix) {
+        valid = 0;
+        break;
+      }
+      int dir_len = snprintf(directory, sizeof(directory), ">%.*s",
+                             (int)(length - suffix), actual);
+      if (dir_len < 0 || (size_t)dir_len >= sizeof(directory)) {
+        dprintf(2, "DD_RIG_TEXTURE_PATH_REFUSED reason=too_long\n");
+        valid = 0;
+        break;
+      }
+      if (*entry->palette && !palette_path_equal(entry->palette, directory))
         valid = 0; /* A native state has one texture directory for its atlas. */
-      if (valid)
-        valid = dd_copy(entry->palette, sizeof(entry->palette), directory);
+      if (valid &&
+          !dd_copy(entry->palette, sizeof(entry->palette), directory)) {
+        dprintf(2, "DD_RIG_TEXTURE_PATH_REFUSED reason=too_long\n");
+        valid = 0;
+      }
     }
     size_t required = pages.count;
     clear_atlas_pages(&pages);
@@ -348,10 +408,14 @@ static const Route *runtime_route(const char *skin, const char *origin,
                                   const SkinCatalog *catalog) {
   char palette[512];
   RigPlan plan = {0};
-  if (strlen(skin) >= sizeof(routes[0]->skin) ||
-      !path_join(palette, sizeof(palette), skin, "/anim/") ||
-      strncmp(skin, "heroes/", 7))
+  if (strncmp(skin, "heroes/", 7))
     return NULL;
+  if (strlen(skin) >= sizeof(routes[0]->skin) ||
+      (origin && strlen(origin) >= sizeof(routes[0]->origin)) ||
+      !path_join(palette, sizeof(palette), skin, "/anim/")) {
+    dprintf(2, "DD_RIG_SOURCE_REFUSED skin=%s reason=too_long\n", skin);
+    return NULL;
+  }
   const char *separator = strchr(skin + 7, '/');
   if (!separator || strchr(separator + 1, '/'))
     return NULL;
@@ -368,12 +432,15 @@ static const Route *runtime_route(const char *skin, const char *origin,
           !strcmp(routes[i]->skin, skin) && !strcmp(routes[i]->origin, origin))
         return routes[i];
   }
+  DdGameRoot game_root;
+  game_root.state = 0;
   const char *known_root = catalog ? catalog->game_root : NULL;
+  void *device = alternate_count ? data_device() : NULL;
+  unsigned roots = device ? alternate_count(device) : 0;
   if (origin && *origin) {
-    void *device = alternate_count ? data_device() : NULL;
-    unsigned roots = device ? alternate_count(device) : 0;
-    int custom =
-        roots == UINT_MAX ? -1 : mod_class(hero, device, roots, known_root);
+    int custom = roots == UINT_MAX
+                     ? -1
+                     : mod_class(hero, device, roots, known_root, &game_root);
     if (custom < 0)
       return NULL;
     if (custom) {
@@ -386,10 +453,6 @@ static const Route *runtime_route(const char *skin, const char *origin,
     }
   }
   NativeFileMatch files = {0};
-  DdGameRoot game_root;
-  game_root.state = 0;
-  void *device = alternate_count ? data_device() : NULL;
-  unsigned roots = device ? alternate_count(device) : 0;
   int valid = 1;
   if (!origin)
     match_files(&files, 1, palette, ".*\\.(png|PNG|tga|TGA)", 0, 0, 2);
@@ -397,15 +460,19 @@ static const Route *runtime_route(const char *skin, const char *origin,
     valid = append_palette_files(&files, origin, palette) &&
             append_palette_files(&files, "", palette) && roots != UINT_MAX;
     if (valid && roots) {
-      const char *cwd = known_root ? known_root : cached_game_root(&game_root);
-      for (unsigned i = roots; valid && i-- > 0;) {
-        const char *root = alternate_root(device, i);
-        if (!root || !memchr(root, 0, 512)) {
-          valid = 0;
-          break;
+      const char *cwd = resolve_game_root(known_root, &game_root);
+      if (!*cwd) {
+        valid = 0;
+      } else {
+        for (unsigned i = roots; valid && i-- > 0;) {
+          const char *root = alternate_root(device, i);
+          if (!root || !memchr(root, 0, 512)) {
+            valid = 0;
+            break;
+          }
+          if (*root && palette_official_source(root, cwd))
+            valid = append_palette_files(&files, root, palette);
         }
-        if (*root && palette_official_source(root, cwd))
-          valid = append_palette_files(&files, root, palette);
       }
     }
   }
@@ -417,8 +484,12 @@ static const Route *runtime_route(const char *skin, const char *origin,
     char request[512], actual[512] = {0};
     RigPlan candidates = {0};
     const char *file = files.begin[i];
-    if (!memchr(file, 0, 256) || strchr(file, '/') || strchr(file, '\\') ||
-        !path_join(request, sizeof(request), palette, file)) {
+    if (!memchr(file, 0, 256) || strchr(file, '/') || strchr(file, '\\')) {
+      valid = 0;
+      break;
+    }
+    if (!path_join(request, sizeof(request), palette, file)) {
+      dprintf(2, "DD_RIG_TEXTURE_PATH_REFUSED reason=too_long\n");
       valid = 0;
       break;
     }
@@ -426,9 +497,13 @@ static const Route *runtime_route(const char *skin, const char *origin,
     const char *lookup = request;
     if (origin) {
       if (pinned_texture(pinned, origin, request, known_root, &game_root) !=
-              1 ||
-          snprintf(explicit_key, sizeof(explicit_key), ">%s", pinned) >=
-              (int)sizeof(explicit_key)) {
+          1) {
+        valid = 0;
+        break;
+      }
+      int key_len = snprintf(explicit_key, sizeof(explicit_key), ">%s", pinned);
+      if (key_len < 0 || (size_t)key_len >= sizeof(explicit_key)) {
+        dprintf(2, "DD_RIG_TEXTURE_PATH_REFUSED reason=too_long\n");
         valid = 0;
         break;
       }
@@ -442,22 +517,27 @@ static const Route *runtime_route(const char *skin, const char *origin,
     if (!found && origin && roots) {
       /* Official DLC heroes and DLC-added actions keep baseline rigs under
        * their official dlc/ root rather than the base heroes/ directory. */
-      const char *cwd = known_root ? known_root : cached_game_root(&game_root);
-      for (unsigned r = roots; !found && r-- > 0;) {
-        const char *dlc = alternate_root(device, r);
-        if (!dlc || !memchr(dlc, 0, 512)) {
-          found = -1;
-          break;
+      const char *cwd = resolve_game_root(known_root, &game_root);
+      if (!*cwd) {
+        found = -1;
+      } else {
+        for (unsigned r = roots; !found && r-- > 0;) {
+          const char *dlc = alternate_root(device, r);
+          if (!dlc || !memchr(dlc, 0, 512)) {
+            found = -1;
+            break;
+          }
+          if (!*dlc || !palette_official_source(dlc, cwd))
+            continue;
+          char dlc_anim[512];
+          if (!join_root_path(dlc_anim, sizeof(dlc_anim), dlc, hero) ||
+              !path_join(dlc_anim, sizeof(dlc_anim), dlc_anim, "/anim")) {
+            dprintf(2, "DD_RIG_PATH_REFUSED skin=%s reason=too_long\n", skin);
+            found = -1;
+            break;
+          }
+          found = matching_rigs_cached(&dir_cache, dlc_anim, file, &candidates);
         }
-        if (!*dlc || !palette_official_source(dlc, cwd))
-          continue;
-        char dlc_anim[512];
-        if (!join_root_path(dlc_anim, sizeof(dlc_anim), dlc, hero) ||
-            !path_join(dlc_anim, sizeof(dlc_anim), dlc_anim, "/anim")) {
-          found = -1;
-          break;
-        }
-        found = matching_rigs_cached(&dir_cache, dlc_anim, file, &candidates);
       }
     }
     if (found < 0) {

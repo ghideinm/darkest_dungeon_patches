@@ -12,7 +12,7 @@ typedef struct {
   Handle *begin, *end, *capacity;
 } Handles;
 typedef struct {
-  char key[256], palette[512];
+  char key[513], palette[512];
 } RigEntry;
 typedef struct {
   RigEntry *entries;
@@ -149,16 +149,24 @@ static int rig_files(const char *directory, NativeFileMatch *files) {
     if (strstr(entry->d_name, ".rig_vanilla.") ||
         strstr(entry->d_name, ".sprite.rig_"))
       continue;
-    char key[256], atlas[512];
+    char key[513], atlas[512];
     struct stat info;
+    int key_len = -1, atlas_len = -1;
     if (n >= 256 ||
-        snprintf(key, sizeof(key), ">%s/%s", directory, entry->d_name) >=
-            (int)sizeof(key) ||
-        stat(key + 1, &info) || !S_ISREG(info.st_mode) || info.st_size == 0 ||
-        (uint64_t)info.st_size > dd_rig_file_limit() ||
-        snprintf(atlas, sizeof(atlas), "%s/%.*s.atlas", directory, (int)n - 5,
-                 entry->d_name) >= (int)sizeof(atlas) ||
-        stat(atlas, &info) || !S_ISREG(info.st_mode) || info.st_size == 0 ||
+        (key_len = snprintf(key, sizeof(key), ">%s/%s", directory,
+                            entry->d_name)) < 0 ||
+        (size_t)key_len >= sizeof(key) ||
+        (atlas_len = snprintf(atlas, sizeof(atlas), "%s/%.*s.atlas", directory,
+                              (int)n - 5, entry->d_name)) < 0 ||
+        (size_t)atlas_len >= sizeof(atlas)) {
+      dprintf(2, "DD_RIG_PATH_REFUSED directory=%s file=%s reason=too_long\n",
+              directory, entry->d_name);
+      valid = 0;
+      break;
+    }
+    if (stat(key + 1, &info) || !S_ISREG(info.st_mode) || info.st_size == 0 ||
+        (uint64_t)info.st_size > dd_rig_file_limit() || stat(atlas, &info) ||
+        !S_ISREG(info.st_mode) || info.st_size == 0 ||
         !append_file_name(files, entry->d_name)) {
       valid = 0;
       break;
@@ -245,8 +253,12 @@ static int atlas_pages_use_file(const AtlasPages *pages, const char *file) {
 }
 static int add_rig_key(RigPlan *plan, const char *key) {
   const char *leaf = strrchr(key, '/');
-  if (!leaf || strlen(key) >= sizeof(plan->entries[0].key))
+  if (!leaf)
     return 0;
+  if (strlen(key) >= sizeof(plan->entries[0].key)) {
+    dprintf(2, "DD_RIG_PATH_REFUSED key=%s reason=too_long\n", key);
+    return 0;
+  }
   for (size_t i = 0; i < plan->count; ++i) {
     if (!strcmp(plan->entries[i].key, key))
       return 1;
@@ -288,7 +300,7 @@ static int same_plan(const RigPlan *a, const RigPlan *b) {
 }
 #endif
 typedef struct {
-  char key[256];
+  char key[513];
   AtlasPages pages;
 } CachedRig;
 typedef struct {
@@ -319,8 +331,11 @@ static const CachedRigDir *load_rig_dir(RigDirCache *cache,
   for (size_t i = 0; i < cache->count; ++i)
     if (palette_path_equal(cache->dirs[i].directory, directory))
       return cache->dirs + i;
-  if (strlen(directory) >= sizeof(cache->dirs[0].directory) ||
-      cache->count == SIZE_MAX)
+  if (strlen(directory) >= sizeof(cache->dirs[0].directory)) {
+    dprintf(2, "DD_RIG_PATH_REFUSED directory=%s reason=too_long\n", directory);
+    return NULL;
+  }
+  if (cache->count == SIZE_MAX)
     return NULL;
   CachedRigDir *grown = grow_array(cache->dirs, &cache->capacity,
                                    cache->count + 1, sizeof(*cache->dirs), 4);
@@ -345,7 +360,7 @@ static const CachedRigDir *load_rig_dir(RigDirCache *cache,
     return dir;
   }
   for (size_t i = 0; i < count; ++i) {
-    char atlas[512], key[256];
+    char atlas[512], key[513];
     const char *name = files.begin[i];
     size_t length = strlen(name);
     int n = snprintf(atlas, sizeof(atlas), "%s/%.*s.atlas", directory,
@@ -353,6 +368,8 @@ static const CachedRigDir *load_rig_dir(RigDirCache *cache,
     int k = snprintf(key, sizeof(key), ">%s/%s", directory, name);
     if (n < 0 || (size_t)n >= sizeof(atlas) || k < 0 ||
         (size_t)k >= sizeof(key)) {
+      dprintf(2, "DD_RIG_PATH_REFUSED directory=%s file=%s reason=too_long\n",
+              directory, name);
       dir->status = -1;
       break;
     }
@@ -391,14 +408,22 @@ static int source_rigs_cached(RigDirCache *cache, const char *skin,
                               const char *file, const char *full,
                               RigPlan *plan) {
   char tail[512], origin[512], hero[256], candidate[512];
-  if (strncmp(skin, "heroes/", 7) ||
-      !path_join(tail, sizeof(tail), skin, "/anim/") ||
-      !path_join(tail, sizeof(tail), tail, file))
+  if (strncmp(skin, "heroes/", 7))
     return -1;
+  if (!path_join(tail, sizeof(tail), skin, "/anim/") ||
+      !path_join(tail, sizeof(tail), tail, file)) {
+    dprintf(2, "DD_RIG_PATH_REFUSED skin=%s file=%s reason=too_long\n", skin,
+            file);
+    return -1;
+  }
   size_t n = strlen(full), length = strlen(tail);
-  if (n < length || !palette_path_equal(full + n - length, tail) ||
-      n - length >= sizeof(origin))
+  if (n < length || !palette_path_equal(full + n - length, tail))
     return -1;
+  if (n - length >= sizeof(origin)) {
+    dprintf(2, "DD_RIG_PATH_REFUSED skin=%s file=%s reason=too_long\n", skin,
+            file);
+    return -1;
+  }
   memcpy(origin, full, n - length);
   origin[n - length] = 0;
   if (*origin &&
@@ -414,8 +439,11 @@ static int source_rigs_cached(RigDirCache *cache, const char *skin,
     const char *relative = level == 0 ? skin : hero;
     char directory[512];
     if (!path_join(directory, sizeof(directory), root, relative) ||
-        !path_join(candidate, sizeof(candidate), directory, "/anim"))
+        !path_join(candidate, sizeof(candidate), directory, "/anim")) {
+      dprintf(2, "DD_RIG_PATH_REFUSED skin=%s file=%s reason=too_long\n", skin,
+              file);
       return -1;
+    }
     int found = matching_rigs_cached(cache, candidate, file, plan);
     if (found < 0)
       return -1; /* Broken local rigs must not silently fall through. */
@@ -436,8 +464,17 @@ static int source_rig(const char *skin, const char *file, const char *full,
     return 0;
   }
   sort_plan(&plan);
-  memcpy(out, plan.entries[0].key + 1, strlen(plan.entries[0].key));
-  *strrchr(out, '/') = 0;
+  if (plan.entries[0].key[0] != '>' ||
+      !dd_copy(out, 512, plan.entries[0].key + 1)) {
+    free(plan.entries);
+    return 0;
+  }
+  char *slash = strrchr(out, '/');
+  if (!slash) {
+    free(plan.entries);
+    return 0;
+  }
+  *slash = 0;
   free(plan.entries);
   return 1;
 }

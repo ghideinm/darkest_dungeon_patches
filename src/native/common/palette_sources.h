@@ -26,7 +26,7 @@ static inline int file_match_count(const NativeFileMatch *files,
 static inline unsigned char palette_path_char(unsigned char c) {
   if (c == '\\')
     return '/';
-#ifdef _WIN32
+#if defined(_WIN32) || defined(DD_PALETTE_CASE_INSENSITIVE_TEST)
   if (c >= 'A' && c <= 'Z')
     return (unsigned char)(c + ('a' - 'A'));
 #endif
@@ -66,12 +66,12 @@ static inline int palette_official_source(const char *origin,
   while (relative[0] == '.' &&
          palette_path_char((unsigned char)relative[1]) == '/')
     relative += 2;
-  const char *prefix = "dlc/";
+  const char *prefix = "dlc";
   for (size_t i = 0; prefix[i]; ++i)
     if (palette_path_char((unsigned char)relative[i]) !=
         (unsigned char)prefix[i])
       return 0;
-  return 1;
+  return !relative[3] || palette_path_char((unsigned char)relative[3]) == '/';
 }
 
 #if defined(_WIN32) || defined(DD_PALETTE_SOURCES_TEST)

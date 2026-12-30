@@ -5,7 +5,7 @@
  * machine. Included by skin_rig_patch.c under !DD_PATCH_SELFTEST. */
 typedef struct {
   char raw[256], skin[256], origin[512];
-  char portrait_key[256];
+  char portrait_key[513];
   int portrait_state; /* 0: unresolved, 1: resolved key, -1: absent/invalid */
 } SkinSource;
 typedef struct {
@@ -191,8 +191,10 @@ static int add_catalog_files(SkinCatalog *catalog, size_t limit,
     snprintf(entry->raw, sizeof(entry->raw), "%s", raw);
     snprintf(entry->origin, sizeof(entry->origin), "%s", origin);
     int n = snprintf(entry->skin, sizeof(entry->skin), "%s/%s", hero, raw);
-    if (n < 0 || (size_t)n >= sizeof(entry->skin))
+    if (n < 0 || (size_t)n >= sizeof(entry->skin)) {
+      dprintf(2, "DD_RIG_PATH_REFUSED reason=too_long\n");
       return 0;
+    }
     size_t length = strlen(entry->skin);
     while (length && strchr("/\\", entry->skin[length - 1]))
       entry->skin[--length] = 0;
@@ -214,6 +216,10 @@ static int build_catalog(SkinCatalog *catalog, void *klass, void *device,
    * reverse order. Keep the origin before its duplicate-name merge loses it. */
   for (unsigned i = roots; valid && i-- > 0;) {
     const void *root = alternate_root(device, i);
+    if (!root || !memchr(root, 0, 512)) {
+      valid = 0;
+      break;
+    }
     const char *origin = root;
     void *archive = pointer_at(root, DD_ALT_ROOT_ARCHIVE_OFFSET);
     void *delegate = pointer_at(root, DD_ALT_ROOT_DELEGATE_OFFSET);
@@ -223,6 +229,7 @@ static int build_catalog(SkinCatalog *catalog, void *klass, void *device,
     else {
       char full[1024];
       if (!join_root_path(full, sizeof(full), origin, directory)) {
+        dprintf(2, "DD_RIG_PATH_REFUSED reason=too_long\n");
         valid = 0;
         break;
       }

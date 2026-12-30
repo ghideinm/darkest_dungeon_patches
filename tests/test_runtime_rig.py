@@ -11,6 +11,9 @@ from pathlib import Path
 
 from darkest_dungeon_patches.paths import COMMON_NATIVE
 
+COMPILE_TIMEOUT = 60
+RUN_TIMEOUT = 30
+
 
 class RuntimeRigFixture:
     @classmethod
@@ -33,6 +36,7 @@ class RuntimeRigFixture:
                 str(cls.binary),
             ],
             check=True,
+            timeout=COMPILE_TIMEOUT,
         )
 
     @classmethod
@@ -63,6 +67,7 @@ class RuntimeRigFixture:
             cwd=self.root,
             capture_output=True,
             text=True,
+            timeout=RUN_TIMEOUT,
         )
 
 
@@ -175,8 +180,57 @@ int main(void) {
                     str(binary),
                 ],
                 check=True,
+                timeout=COMPILE_TIMEOUT,
             )
-            subprocess.run([str(binary)], check=True)
+            subprocess.run([str(binary)], check=True, timeout=RUN_TIMEOUT)
+
+    def test_palette_official_source_handles_dlc_without_trailing_slash(self):
+        with tempfile.TemporaryDirectory(prefix="dd-palette-dlc-") as directory:
+            root = Path(directory)
+            source = root / "official.c"
+            source.write_text(r"""#include "palette_sources.h"
+#include <assert.h>
+int main(void) {
+  assert(palette_official_source("C:/Game/dlc", "C:/Game") == 1);
+  assert(palette_official_source("C:/Game/dlc/", "C:/Game") == 1);
+  assert(palette_official_source("C:/Game/dlc/official", "C:/Game") == 1);
+  assert(palette_official_source("C:/Game/dlc", "C:/Game/") == 1);
+  assert(palette_official_source("C:/Game/dlc_extra", "C:/Game") == 0);
+  assert(palette_official_source("C:/Game/dlc_extra/", "C:/Game") == 0);
+  assert(palette_official_source("C:/Game/dlc_extra/official", "C:/Game") == 0);
+  assert(palette_official_source("dlc", "") == 1);
+  assert(palette_official_source("./dlc", "") == 1);
+  assert(palette_official_source("dlc_extra", "") == 0);
+  assert(palette_official_source("dl", "") == 0);
+  assert(palette_official_source("C:/Game/mods/dlc", "C:/Game") == 0);
+#ifdef DD_PALETTE_CASE_INSENSITIVE_TEST
+  assert(palette_official_source("C:\\Game\\DLC", "c:/game/") == 1);
+  assert(palette_official_source("C:\\Game\\DLC_EXTRA", "c:/game/") == 0);
+#endif
+  return 0;
+}
+""")
+            for flags in ([], ["-DDD_PALETTE_CASE_INSENSITIVE_TEST"]):
+                binary = root / f"official_{len(flags)}"
+                subprocess.run(
+                    [
+                        "clang",
+                        "-std=c11",
+                        "-Wall",
+                        "-Wextra",
+                        "-Werror",
+                        "-fsanitize=address,undefined",
+                        *flags,
+                        "-I",
+                        str(COMMON_NATIVE),
+                        str(source),
+                        "-o",
+                        str(binary),
+                    ],
+                    check=True,
+                    timeout=COMPILE_TIMEOUT,
+                )
+                subprocess.run([str(binary)], check=True, timeout=RUN_TIMEOUT)
 
 
 class DynamicStorageTest(unittest.TestCase):
@@ -264,8 +318,9 @@ int main(void) {
                     str(binary),
                 ],
                 check=True,
+                timeout=COMPILE_TIMEOUT,
             )
-            subprocess.run([str(binary)], check=True)
+            subprocess.run([str(binary)], check=True, timeout=RUN_TIMEOUT)
 
 
 class RuntimeLoadingTest(RuntimeRigFixture, unittest.TestCase):
@@ -346,6 +401,7 @@ void dd_runtime_test_io_counts(unsigned *dirs, unsigned *opens, unsigned *stats)
                 str(library),
             ],
             check=True,
+            timeout=COMPILE_TIMEOUT,
         )
         cls.library = ctypes.CDLL(str(library))
         cls.library.dd_runtime_test_bind.argtypes = [ctypes.c_size_t] + [ctypes.c_void_p] * 8
@@ -1339,6 +1395,671 @@ void dd_runtime_test_io_counts(unsigned *dirs, unsigned *opens, unsigned *stats)
             self.assertEqual(self.library.dd_runtime_test_find_route(actor, 1), r1)
         self.assertEqual(self.io_counts(), (0, 0, 0))
         self.assertEqual(self.resolve_calls, 0)
+
+
+class RigDiscoveryHardeningTest(unittest.TestCase):
+    """Sanitizer-backed tests for long UTF-8 paths, cwd fallback, and edge guards."""
+
+    def compile_and_run(self, root, name, code, extra_flags=(), args=()):
+        source = root / f"{name}.c"
+        binary = root / name
+        source.write_text(code, encoding="utf-8")
+        subprocess.run(
+            [
+                "clang",
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fsanitize=address,undefined",
+                *extra_flags,
+                str(source),
+                "-ldl",
+                "-lm",
+                "-o",
+                str(binary),
+            ],
+            check=True,
+            timeout=COMPILE_TIMEOUT,
+        )
+        return subprocess.run(
+            [str(binary), *args],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=RUN_TIMEOUT,
+        )
+
+    @staticmethod
+    def write_rig(root, directory, action="idle", pages=("idle.png",)):
+        path = root / directory
+        path.mkdir(parents=True, exist_ok=True)
+        (path / f"alpha.sprite.{action}.skel").write_bytes(b"fixture skeleton")
+        (path / f"alpha.sprite.{action}.atlas").write_text(
+            "".join(
+                f"\n{page}\nsize: 8,8\nformat: RGBA8888\nregion\n  rotate: false\n"
+                for page in pages
+            ),
+            encoding="utf-8",
+        )
+
+    @staticmethod
+    def write_file(root, relative, content=b"texture fixture"):
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+
+    def test_utf8_long_texture_path_preserves_full_palette_directory(self):
+        with tempfile.TemporaryDirectory(prefix="dd-utf8-tex-") as directory:
+            root = Path(directory)
+            # 7 nested UTF-8 Chinese segments: each component < 255 bytes (NAME_MAX),
+            # full texture path is ~333 bytes (within 270..450), skeleton path < 255.
+            segment = "中文皮肤目录_模组路径_长名称"
+            origin_333 = "mods/" + "/".join([segment] * 7) + "/"
+            origin_417 = "mods/" + "/".join([segment] * 9) + "/"
+            skin = "heroes/alpha/alpha_E"
+            actual_333 = f"{origin_333}{skin}/anim/idle.png"
+            actual_417 = f"{origin_417}{skin}/anim/idle.png"
+            self.assertGreaterEqual(len(actual_333.encode("utf-8")), 270)
+            self.assertLessEqual(len(actual_333.encode("utf-8")), 450)
+            self.assertGreaterEqual(len(actual_417.encode("utf-8")), 270)
+            self.assertLessEqual(len(actual_417.encode("utf-8")), 450)
+
+            self.write_rig(root, "heroes/alpha/anim", action="idle", pages=("idle.png",))
+            self.write_file(root, actual_333)
+            self.write_file(root, actual_417)
+
+            code = (
+                '#define DD_RIG_RUNTIME_TEST\n#include "'
+                + (COMMON_NATIVE / "skin_rig_patch.c").as_posix()
+                + '"\n#include <assert.h>\n'
+                + r"""
+static char fake_storage[0x40];
+static void *storage_ptr = fake_storage;
+static void *manager_ptr = (void *)0x20;
+static bool resolve_passthrough(void *s, int mount, const char *req, char *out,
+                                unsigned cap) {
+  (void)s;
+  (void)mount;
+  assert(req[0] == '>');
+  return dd_copy(out, cap, req + 1);
+}
+int main(int argc, char **argv) {
+  assert(argc == 5);
+  const char *origin_a = argv[1], *actual_a = argv[2];
+  const char *origin_b = argv[3], *actual_b = argv[4];
+  base = 0;
+  native_symbols.values[DD_STORAGE] = (uintptr_t)&storage_ptr;
+  native_symbols.values[DD_RESOURCE] = (uintptr_t)&manager_ptr;
+  full_path = resolve_passthrough;
+
+  RigPlan direct = {0};
+  const char *short_key = ">heroes/alpha/anim/alpha.sprite.idle.skel";
+  assert(strlen(short_key) < 255);
+  assert(add_rig_key(&direct, short_key));
+  assert(record_palette(&direct, short_key, actual_a));
+  char expected_a[512], expected_b[512];
+  snprintf(expected_a, sizeof(expected_a), ">%sheroes/alpha/alpha_E/anim/",
+           origin_a);
+  snprintf(expected_b, sizeof(expected_b), ">%sheroes/alpha/alpha_E/anim/",
+           origin_b);
+  assert(!strcmp(direct.entries[0].palette, expected_a));
+  free(direct.entries);
+
+  RigPlan direct_b = {0};
+  assert(add_rig_key(&direct_b, short_key));
+  assert(record_palette(&direct_b, short_key, actual_b));
+  assert(!strcmp(direct_b.entries[0].palette, expected_b));
+  free(direct_b.entries);
+
+  const Route *route_a = runtime_route("heroes/alpha/alpha_E", origin_a, NULL);
+  assert(route_a && route_a->plan && route_a->plan->count == 1);
+  assert(!strcmp(route_a->plan->entries[0].key, short_key));
+  assert(!strcmp(route_a->plan->entries[0].palette, expected_a));
+
+  const Route *route_b = runtime_route("heroes/alpha/alpha_E", origin_b, NULL);
+  assert(route_b && route_b->plan && route_b->plan->count == 1);
+  assert(!strcmp(route_b->plan->entries[0].key, short_key));
+  assert(!strcmp(route_b->plan->entries[0].palette, expected_b));
+
+  clear_routes();
+  return 0;
+}
+"""
+            )
+            result = self.compile_and_run(
+                root,
+                "utf8_tex",
+                code,
+                args=(origin_333, actual_333, origin_417, actual_417),
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_utf8_long_rig_and_portrait_keys_and_native_key_limit_diagnostics(self):
+        with tempfile.TemporaryDirectory(prefix="dd-utf8-keys-") as directory:
+            root = Path(directory)
+            segment = "中文皮肤目录_模组路径_长名称"
+            origin = "mods/" + "/".join([segment] * 7) + "/"
+            skin = "heroes/alpha/alpha_A"
+            expected_rig_key = f">{origin}heroes/alpha/anim/alpha.sprite.idle.skel"
+            expected_portrait_key = f">{origin}{skin}/alpha_portrait_roster.png"
+            self.assertGreaterEqual(len(expected_rig_key.encode("utf-8")), 270)
+            self.assertLessEqual(len(expected_rig_key.encode("utf-8")), 400)
+            self.assertGreaterEqual(len(expected_portrait_key.encode("utf-8")), 270)
+            self.assertLessEqual(len(expected_portrait_key.encode("utf-8")), 400)
+
+            (root / "heroes/alpha").mkdir(parents=True, exist_ok=True)
+            self.write_rig(root, f"{origin}heroes/alpha/anim", action="idle", pages=("idle.png",))
+            self.write_file(root, f"{origin}{skin}/anim/idle.png")
+            self.write_file(root, f"{origin}{skin}/alpha_portrait_roster.png", b"portrait")
+
+            code = (
+                '#define DD_RIG_RUNTIME_TEST\n#include "'
+                + (COMMON_NATIVE / "skin_rig_patch.c").as_posix()
+                + '"\n#include <assert.h>\n'
+                + r"""
+static unsigned char fake_storage[0x40], fake_klass[0x200], fake_actor[0xc00];
+static unsigned char fake_campaign[0xf00], fake_node[0x80];
+static void *storage_ptr = fake_storage;
+static void *manager_ptr = (void *)0x20;
+static char stored_keys[16][513];
+static char truncated_buf[256];
+static unsigned next_handle_idx, spine_loads, spine_releases, texture_loads,
+    sprite_news;
+static int name_mode; /* 0: full, 1: truncate 255, 2: NULL */
+
+static void *get_fake_class(void *a) {
+  (void)a;
+  return fake_klass;
+}
+static void *fake_assets(void) { return fake_campaign; }
+static bool resolve_passthrough(void *s, int mount, const char *req, char *out,
+                                unsigned cap) {
+  (void)s;
+  (void)mount;
+  assert(req[0] == '>');
+  return dd_copy(out, cap, req + 1);
+}
+static void mock_load_spine(Handle *out, const char *key, int flags,
+                            const void *cb) {
+  (void)flags;
+  (void)cb;
+  assert(next_handle_idx < 16);
+  assert(dd_copy(stored_keys[next_handle_idx], 513, key));
+  *out = (Handle){(int)next_handle_idx++, 1, NULL};
+  ++spine_loads;
+}
+static void mock_load_texture(Handle *out, const char *key, unsigned flags) {
+  (void)flags;
+  assert(next_handle_idx < 16);
+  assert(dd_copy(stored_keys[next_handle_idx], 513, key));
+  *out = (Handle){(int)next_handle_idx++, 1, NULL};
+  ++texture_loads;
+}
+static void mock_release(Handle *h) {
+  if (h->generation >= 0)
+    ++spine_releases;
+  *h = (Handle){0, -1, NULL};
+}
+static void *mock_get(void *m, const Handle *h) {
+  (void)m;
+  return h->generation >= 0 ? (void *)1 : NULL;
+}
+static void *mock_new(const Handles *h, int flag) {
+  (void)h;
+  (void)flag;
+  ++sprite_news;
+  return (void *)0x1234;
+}
+static const char *mock_name(void *m, const Handle *h) {
+  (void)m;
+  if (h->index < 0 || h->generation < 0 || (unsigned)h->index >= next_handle_idx)
+    return NULL;
+  const char *full = stored_keys[h->index];
+  if (name_mode == 1 && strlen(full) >= 256) {
+    memcpy(truncated_buf, full, 255);
+    truncated_buf[255] = 0;
+    return truncated_buf;
+  }
+  if (name_mode == 2 && strlen(full) >= 256)
+    return NULL;
+  return full;
+}
+int main(int argc, char **argv) {
+  assert(argc == 4);
+  const char *origin = argv[1], *expected_rig = argv[2],
+             *expected_portrait = argv[3];
+  base = 0;
+  native_symbols.values[DD_STORAGE] = (uintptr_t)&storage_ptr;
+  native_symbols.values[DD_RESOURCE] = (uintptr_t)&manager_ptr;
+  native_symbols.values[DD_ASSETS] = (uintptr_t)fake_assets;
+  void *node_ptr = fake_node;
+  memcpy(fake_campaign + DD_LINUX_CAMPAIGN_PREVIEW_ROOT_OFFSET, &node_ptr,
+         sizeof(node_ptr));
+  void *vtable[8] = {0};
+  vtable[DD_CLASS_VTABLE_OFFSET / sizeof(void *)] = (void *)get_fake_class;
+  void *vt_ptr = vtable;
+  memcpy(fake_actor, &vt_ptr, sizeof(vt_ptr));
+
+  runtime_enabled = 1;
+  full_path = resolve_passthrough;
+  load_spine = mock_load_spine;
+  load_texture = mock_load_texture;
+  release_spine = mock_release;
+  get_resource = mock_get;
+  native_new = mock_new;
+  resource_name = mock_name;
+
+  /* 1. Rig key 270..400 bytes: full key preserved without 256 truncation. */
+  const Route *route = runtime_route("heroes/alpha/alpha_A", origin, NULL);
+  assert(route && route->plan && route->plan->count == 1);
+  assert(!strcmp(route->plan->entries[0].key, expected_rig));
+
+  name_mode = 0;
+  assert(make_sprite(NULL, route) == (void *)0x1234);
+  assert(spine_loads == 1 && spine_releases == 1 && sprite_news == 1);
+  assert(!strcmp(stored_keys[0], expected_rig));
+
+  /* 2. Mock resource_name 256-byte truncation on rig key: release + log. */
+  name_mode = 1;
+  assert(make_sprite(NULL, route) == NULL);
+  assert(spine_loads == 2 && spine_releases == 2 && sprite_news == 1);
+
+  /* 3. Mock resource_name NULL on rig key: release + log. */
+  name_mode = 2;
+  assert(make_sprite(NULL, route) == NULL);
+  assert(spine_loads == 3 && spine_releases == 3 && sprite_news == 1);
+
+  /* 4. Portrait key 270..400 bytes: full key preserved without truncation. */
+  SkinSource entry = {0};
+  assert(dd_copy(entry.skin, sizeof(entry.skin), "heroes/alpha/alpha_A"));
+  assert(dd_copy(entry.origin, sizeof(entry.origin), origin));
+  SkinCatalog catalog = {.klass = fake_klass, .count = 1, .entries = &entry};
+
+  Handle slot = {0, -1, NULL};
+  mock_load_texture(&slot, "heroes/alpha/alpha_A/alpha_portrait_roster.png", 0);
+  Handles view = {&slot, &slot + 1, &slot + 1};
+  memcpy(fake_node + DD_PREVIEW_NODE_SPRITE_OFFSET - DD_PREVIEW_PORTRAITS_DELTA,
+         &view, sizeof(view));
+
+  name_mode = 0;
+  unsigned loads_before = texture_loads, rel_before = spine_releases;
+  sync_portraits_with_catalog(fake_actor, &catalog);
+  assert(entry.portrait_state == 1);
+  assert(!strcmp(entry.portrait_key, expected_portrait));
+  assert(texture_loads == loads_before + 1 && spine_releases == rel_before + 1);
+  assert(!strcmp(stored_keys[slot.index], expected_portrait));
+
+  /* 5. Portrait with 256-byte truncation: release, negative-cache, no spam. */
+  mock_release(&slot);
+  mock_load_texture(&slot, "heroes/alpha/alpha_A/alpha_portrait_roster.png", 0);
+  int orig_idx = slot.index;
+  entry.portrait_state = 0;
+  entry.portrait_key[0] = 0;
+  name_mode = 1;
+  loads_before = texture_loads;
+  rel_before = spine_releases;
+  sync_portraits_with_catalog(fake_actor, &catalog);
+  assert(slot.index == orig_idx);
+  assert(texture_loads == loads_before + 1 && spine_releases == rel_before + 1);
+  assert(entry.portrait_state == -1 && entry.portrait_key[0] == 0);
+  sync_portraits_with_catalog(fake_actor, &catalog);
+  assert(texture_loads == loads_before + 1);
+
+  /* 6. Portrait with NULL resource_name: release, negative-cache, no spam. */
+  entry.portrait_state = 0;
+  entry.portrait_key[0] = 0;
+  name_mode = 2;
+  loads_before = texture_loads;
+  rel_before = spine_releases;
+  sync_portraits_with_catalog(fake_actor, &catalog);
+  assert(slot.index == orig_idx);
+  assert(texture_loads == loads_before + 1 && spine_releases == rel_before + 1);
+  assert(entry.portrait_state == -1 && entry.portrait_key[0] == 0);
+  sync_portraits_with_catalog(fake_actor, &catalog);
+  assert(texture_loads == loads_before + 1);
+
+  clear_routes();
+  return 0;
+}
+"""
+            )
+            result = self.compile_and_run(
+                root,
+                "utf8_keys",
+                code,
+                args=(origin, expected_rig_key, expected_portrait_key),
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            rig_len = len(expected_rig_key.encode("utf-8"))
+            portrait_len = len(expected_portrait_key.encode("utf-8"))
+            self.assertEqual(
+                result.stderr.count(f"reason=native_key_limit len={rig_len}"),
+                2,
+                result.stderr,
+            )
+            self.assertEqual(
+                result.stderr.count(f"reason=native_key_limit len={portrait_len}"),
+                2,
+                result.stderr,
+            )
+            self.assertIn("DD_RIG_SPRITE_REFUSED", result.stderr)
+            self.assertIn("DD_RIG_PORTRAIT_REFUSED", result.stderr)
+
+    def test_over_512_byte_paths_refused_with_too_long_log(self):
+        with tempfile.TemporaryDirectory(prefix="dd-too-long-") as directory:
+            root = Path(directory)
+            # 12 segments * 41 bytes + 11 slashes + 6 = 509 bytes (< 512 for origin,
+            # > 512 once joined with heroes/alpha/alpha_A/anim/idle.png).
+            segment = "中文皮肤目录_模组路径_长名称"
+            origin_near_512 = "mods/" + "/".join([segment] * 12) + "/"
+            origin_over_512 = "mods/" + "/".join([segment] * 13) + "/"
+            rig_dir_near_512 = "mods/" + "/".join([segment] * 11) + "/heroes/alpha/anim"
+            self.assertLess(len(origin_near_512.encode("utf-8")), 512)
+            self.assertGreater(len(origin_over_512.encode("utf-8")), 512)
+            self.assertLess(len(rig_dir_near_512.encode("utf-8")), 512)
+            rig_key_path = f">{rig_dir_near_512}/alpha.sprite.very_long_action_name_0123456789.skel"
+            self.assertGreaterEqual(len(rig_key_path.encode("utf-8")), 513)
+
+            (root / "heroes/alpha").mkdir(parents=True, exist_ok=True)
+            self.write_file(root, f"{origin_near_512}heroes/alpha/alpha_A/anim/idle.png")
+            self.write_rig(
+                root,
+                rig_dir_near_512,
+                action="very_long_action_name_0123456789",
+                pages=("idle.png",),
+            )
+
+            code = (
+                '#define DD_RIG_RUNTIME_TEST\n#include "'
+                + (COMMON_NATIVE / "skin_rig_patch.c").as_posix()
+                + '"\n#include <assert.h>\n'
+                + r"""
+static char fake_storage[0x40];
+static void *storage_ptr = fake_storage;
+static void *manager_ptr = (void *)0x20;
+static bool resolve_passthrough(void *s, int mount, const char *req, char *out,
+                                unsigned cap) {
+  (void)s;
+  (void)mount;
+  assert(req[0] == '>');
+  return dd_copy(out, cap, req + 1);
+}
+int main(int argc, char **argv) {
+  assert(argc == 4);
+  const char *origin_near = argv[1], *origin_over = argv[2],
+             *rig_dir = argv[3];
+  base = 0;
+  native_symbols.values[DD_STORAGE] = (uintptr_t)&storage_ptr;
+  native_symbols.values[DD_RESOURCE] = (uintptr_t)&manager_ptr;
+  full_path = resolve_passthrough;
+
+  /* 1. record_palette refuses directory > 512 bytes with reason=too_long. */
+  RigPlan plan = {0};
+  const char *short_key = ">heroes/alpha/anim/alpha.sprite.idle.skel";
+  assert(add_rig_key(&plan, short_key));
+  char long_actual[600];
+  memset(long_actual, 'a', 520);
+  memcpy(long_actual + 520, "/idle.png", 10);
+  assert(!record_palette(&plan, short_key, long_actual));
+
+  /* 2. add_rig_key refuses key >= 513 bytes with reason=too_long. */
+  char long_key[600];
+  long_key[0] = '>';
+  memset(long_key + 1, 'b', 512);
+  memcpy(long_key + 513, "/a.skel", 8);
+  assert(!add_rig_key(&plan, long_key));
+  free(plan.entries);
+
+  /* 3. runtime_route refuses origin >= 512 bytes with reason=too_long. */
+  assert(runtime_route("heroes/alpha/alpha_A", origin_over, NULL) == NULL);
+
+  /* 4. runtime_route refuses origin + request > 512 bytes with reason=too_long. */
+  assert(runtime_route("heroes/alpha/alpha_A", origin_near, NULL) == NULL);
+
+  /* 5. rig_files refuses skeleton key >= 513 bytes with reason=too_long. */
+  NativeFileMatch files = {0};
+  assert(rig_files(rig_dir, &files) == -1);
+  free(files.begin);
+
+  clear_routes();
+  return 0;
+}
+"""
+            )
+            result = self.compile_and_run(
+                root,
+                "too_long",
+                code,
+                args=(origin_near_512, origin_over_512, rig_dir_near_512),
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("DD_RIG_TEXTURE_PATH_REFUSED reason=too_long", result.stderr)
+            self.assertIn(
+                "DD_RIG_SOURCE_REFUSED skin=heroes/alpha/alpha_A reason=too_long", result.stderr
+            )
+            self.assertIn("DD_RIG_PATH_REFUSED", result.stderr)
+            self.assertGreaterEqual(result.stderr.count("reason=too_long"), 5, result.stderr)
+
+    def test_empty_catalog_game_root_falls_back_to_cached_cwd_and_fails_closed(self):
+        with tempfile.TemporaryDirectory(prefix="dd-empty-root-") as directory:
+            root = Path(directory)
+            dlc_abs = str(root / "dlc/official")
+            self.write_rig(
+                root, "dlc/official/heroes/alpha/anim", action="idle", pages=("idle.png",)
+            )
+            self.write_file(root, "dlc/official/heroes/alpha/alpha_A/anim/idle.png")
+            self.write_file(root, "mods/other/heroes/alpha/alpha_A/anim/other.png")
+
+            code = (
+                """#define _GNU_SOURCE
+#include <errno.h>
+#include <unistd.h>
+static int force_getcwd_fail;
+static char *fixture_getcwd(char *buf, size_t size) {
+  if (force_getcwd_fail) {
+    errno = ERANGE;
+    return NULL;
+  }
+  return getcwd(buf, size);
+}
+#define getcwd fixture_getcwd
+#define DD_RIG_RUNTIME_TEST
+#include \""""
+                + (COMMON_NATIVE / "skin_rig_patch.c").as_posix()
+                + '"\n#include <assert.h>\n'
+                + r"""
+static unsigned char fake_storage[0x40];
+static void *storage_ptr = fake_storage;
+static void *manager_ptr = (void *)0x20;
+static char alt_roots[2][0x210];
+static unsigned alt_root_count = 2;
+
+static unsigned mock_alt_count(void *device) {
+  (void)device;
+  return alt_root_count;
+}
+static const void *mock_alt_root(void *device, unsigned i) {
+  (void)device;
+  return i < alt_root_count ? alt_roots[i] : NULL;
+}
+static bool resolve_passthrough(void *s, int mount, const char *req, char *out,
+                                unsigned cap) {
+  (void)s;
+  (void)mount;
+  assert(req[0] == '>');
+  return dd_copy(out, cap, req + 1);
+}
+int main(int argc, char **argv) {
+  assert(argc == 2);
+  const char *dlc_abs = argv[1];
+  base = 0;
+  native_symbols.values[DD_STORAGE] = (uintptr_t)&storage_ptr;
+  native_symbols.values[DD_RESOURCE] = (uintptr_t)&manager_ptr;
+  void *dev = (void *)0x55;
+  memcpy(fake_storage + DD_STORAGE_DATA_DEVICE_OFFSET, &dev, sizeof(dev));
+  alternate_count = mock_alt_count;
+  alternate_root = mock_alt_root;
+  full_path = resolve_passthrough;
+
+  assert(dd_copy(alt_roots[0], 512, dlc_abs));
+  assert(dd_copy(alt_roots[1], 512, "mods/other/"));
+
+  SkinCatalog catalog = {0};
+  catalog.game_root[0] = '\0';
+
+  /* 1. pinned_texture falls back to cached_game_root when game_root is "". */
+  DdGameRoot lazy = {0};
+  char out[512] = {0};
+  assert(pinned_texture(out, "mods/skin/",
+                        "heroes/alpha/alpha_A/anim/idle.png",
+                        catalog.game_root, &lazy) == 1);
+  assert(lazy.state == 1);
+  char expected_tex[512];
+  snprintf(expected_tex, sizeof(expected_tex),
+           "%s/heroes/alpha/alpha_A/anim/idle.png", dlc_abs);
+  assert(!strcmp(out, expected_tex));
+  /* User mod is still excluded as non-official. */
+  assert(pinned_texture(out, "mods/skin/",
+                        "heroes/alpha/alpha_A/anim/other.png",
+                        catalog.game_root, &lazy) == 0);
+
+  /* 2. runtime_route with catalog->game_root[0] == '\0' recognizes DLC hero. */
+  const Route *route =
+      runtime_route("heroes/alpha/alpha_A", "mods/skin/", &catalog);
+  assert(route && route->plan && route->plan->count == 1);
+  char expected_rig[512], expected_pal[512];
+  snprintf(expected_rig, sizeof(expected_rig),
+           ">%s/heroes/alpha/anim/alpha.sprite.idle.skel", dlc_abs);
+  snprintf(expected_pal, sizeof(expected_pal),
+           ">%s/heroes/alpha/alpha_A/anim/", dlc_abs);
+  assert(!strcmp(route->plan->entries[0].key, expected_rig));
+  assert(!strcmp(route->plan->entries[0].palette, expected_pal));
+  clear_routes();
+
+  /* 3. Fail-closed when roots > 0 and fallback cwd is empty. */
+  DdGameRoot failed_lazy = {.state = -1};
+  assert(pinned_texture(out, "mods/skin/",
+                        "heroes/alpha/alpha_A/anim/idle.png",
+                        catalog.game_root, &failed_lazy) == -1);
+  assert(pinned_texture(out, "mods/skin/",
+                        "heroes/alpha/alpha_A/anim/idle.png",
+                        catalog.game_root, NULL) == -1);
+
+  force_getcwd_fail = 1;
+  assert(runtime_route("heroes/alpha/alpha_A", "mods/skin/", &catalog) == NULL);
+  /* Also verify fail-closed inside runtime_route even when base hero exists. */
+  assert(!mkdir("heroes", 0755) && !mkdir("heroes/alpha", 0755));
+  assert(runtime_route("heroes/alpha/alpha_A", "mods/skin/", &catalog) == NULL);
+
+  clear_routes();
+  return 0;
+}
+"""
+            )
+            result = self.compile_and_run(root, "empty_root", code, args=(dlc_abs,))
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_append_palette_files_case_dedup_and_null_alternate_root(self):
+        with tempfile.TemporaryDirectory(prefix="dd-p2-6-") as directory:
+            root = Path(directory)
+            self.write_file(root, "mods/a/heroes/alpha/alpha_A/anim/Idle.png")
+            self.write_file(root, "heroes/alpha/alpha_A/anim/idle.png")
+            self.write_file(root, "mods/a/heroes/alpha/alpha_A/anim/WALK.TGA")
+            self.write_file(root, "heroes/alpha/alpha_A/anim/walk.tga")
+
+            code = (
+                '#define DD_RIG_RUNTIME_TEST\n#include "'
+                + (COMMON_NATIVE / "skin_rig_patch.c").as_posix()
+                + '"\n#include <assert.h>\n'
+                + r"""
+static unsigned char fake_storage[0x40];
+static void *storage_ptr = fake_storage;
+static char valid_root[0x210] = "mods/a/";
+static int null_alt_countdown;
+static const char *native_skins[1] = {"heroes/alpha/alpha_A/"};
+
+static unsigned mock_colour_count(void *k) {
+  (void)k;
+  return 1;
+}
+static const char *mock_colour_path(void *k, unsigned i) {
+  (void)k;
+  return i == 0 ? native_skins[0] : NULL;
+}
+static void mock_match_device(NativeFileMatch *files, void *dev,
+                              const char *dir, const char *pat, int d, int o,
+                              int f) {
+  (void)dev;
+  (void)dir;
+  (void)pat;
+  (void)d;
+  (void)o;
+  (void)f;
+  *files = (NativeFileMatch){0};
+}
+static void mock_destroy_match(NativeFileMatch *files) {
+  free(files->begin);
+  *files = (NativeFileMatch){0};
+}
+static unsigned mock_alt_count(void *dev) {
+  (void)dev;
+  return 1;
+}
+static const void *mock_alt_root(void *dev, unsigned i) {
+  (void)dev;
+  (void)i;
+  if (null_alt_countdown > 0) {
+    --null_alt_countdown;
+    return valid_root;
+  }
+  return NULL;
+}
+int main(void) {
+  /* 1. append_palette_files deduplicates case-insensitively via palette_path_equal. */
+  NativeFileMatch files = {0};
+  assert(append_palette_files(&files, "mods/a/", "heroes/alpha/alpha_A/anim/"));
+  assert(append_palette_files(&files, "", "heroes/alpha/alpha_A/anim/"));
+  size_t count = 0;
+  assert(file_match_count(&files, &count));
+  assert(count == 2);
+  free(files.begin);
+
+  /* 2. build_catalog safely returns 0 when alternate_root returns NULL. */
+  base = 0;
+  native_symbols.values[DD_STORAGE] = (uintptr_t)&storage_ptr;
+  void *dev = (void *)0x55;
+  memcpy(fake_storage + DD_STORAGE_DATA_DEVICE_OFFSET, &dev, sizeof(dev));
+  colour_count = mock_colour_count;
+  colour_path = mock_colour_path;
+  match_device = mock_match_device;
+  destroy_match = mock_destroy_match;
+  alternate_count = mock_alt_count;
+  alternate_root = mock_alt_root;
+
+  SkinSource entries[1] = {0};
+  SkinCatalog catalog = {.entries = entries};
+  null_alt_countdown = 0;
+  assert(build_catalog(&catalog, (void *)0x1, dev, 1, 1, "heroes/alpha",
+                       "heroes/alpha/", "(.*)alpha_([A-Z])(\\\\|/)", "", 1) ==
+         0);
+
+  /* 3. source_catalog also cleans up cleanly if alternate_root turns NULL mid-build. */
+  null_alt_countdown = 1;
+  assert(source_catalog((void *)0x1) == NULL);
+
+  clear_catalogs();
+  return 0;
+}
+"""
+            )
+            result = self.compile_and_run(
+                root,
+                "p2_6",
+                code,
+                extra_flags=("-DDD_PALETTE_CASE_INSENSITIVE_TEST",),
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

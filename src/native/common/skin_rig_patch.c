@@ -188,8 +188,17 @@ static void *make_sprite(void *klass, const Route *route) {
       ++loaded;
       const char *registered = resource_name(manager, selected + i);
       /* Refuse native hash aliases instead of reusing another source's rig. */
-      valid = registered && !strcmp(registered, key) &&
-              get_resource(manager, selected + i);
+      if (!registered || strcmp(registered, key)) {
+        size_t key_len = strlen(key);
+        if (key_len >= 256)
+          dprintf(2,
+                  "DD_RIG_SPRITE_REFUSED skin=%s key=%s "
+                  "reason=native_key_limit len=%zu\n",
+                  route->skin, key, key_len);
+        valid = 0;
+      } else if (!get_resource(manager, selected + i)) {
+        valid = 0;
+      }
     }
     Handles view = {selected, selected + loaded, selected + loaded};
     void *sprite = valid ? native_new(&view, 0) : NULL;
@@ -385,6 +394,8 @@ static void sync_portraits_with_catalog(void *actor, SkinCatalog *catalog) {
   void *manager = *(void **)(native_address(DD_RESOURCE));
   if (!manager)
     return;
+  DdGameRoot game_root;
+  game_root.state = 0;
   for (size_t i = 0; i < catalog->count; ++i) {
     SkinSource *source = catalog->entries + i;
     if (!*source->origin || source->portrait_state < 0)
@@ -393,18 +404,24 @@ static void sync_portraits_with_catalog(void *actor, SkinCatalog *catalog) {
       const char *hero = source->skin + strlen("heroes/");
       const char *separator = strchr(hero, '/');
       char request[512], actual[512];
-      int length = separator
-                       ? snprintf(request, sizeof(request),
-                                  "%s/%.*s_portrait_roster.png", source->skin,
-                                  (int)(separator - hero), hero)
-                       : -1;
+      if (!separator) {
+        source->portrait_key[0] = 0;
+        source->portrait_state = -1;
+        continue;
+      }
+      int length =
+          snprintf(request, sizeof(request), "%s/%.*s_portrait_roster.png",
+                   source->skin, (int)(separator - hero), hero);
       if (length < 0 || (size_t)length >= sizeof(request)) {
+        dprintf(2,
+                "DD_RIG_PORTRAIT_REFUSED index=%zu source=%s reason=too_long\n",
+                i, source->origin);
         source->portrait_key[0] = 0;
         source->portrait_state = -1;
         continue;
       }
       int found = pinned_texture(actual, source->origin, request,
-                                 catalog->game_root, NULL);
+                                 catalog->game_root, &game_root);
       if (found < 0)
         continue; /* Do not negative-cache transient stat or root errors. */
       if (!found) {
@@ -415,6 +432,9 @@ static void sync_portraits_with_catalog(void *actor, SkinCatalog *catalog) {
       int key_len = snprintf(source->portrait_key, sizeof(source->portrait_key),
                              ">%s", actual);
       if (key_len < 0 || (size_t)key_len >= sizeof(source->portrait_key)) {
+        dprintf(2,
+                "DD_RIG_PORTRAIT_REFUSED index=%zu source=%s reason=too_long\n",
+                i, source->origin);
         source->portrait_key[0] = 0;
         source->portrait_state = -1;
         continue;
@@ -431,8 +451,18 @@ static void sync_portraits_with_catalog(void *actor, SkinCatalog *catalog) {
     name = resource_name(manager, &loaded);
     if (!name || strcmp(name, key)) {
       release_spine(&loaded);
-      dprintf(2, "DD_RIG_PORTRAIT_REFUSED index=%zu source=%s\n", i,
-              source->origin);
+      size_t key_len = strlen(key);
+      if (key_len >= 256) {
+        source->portrait_key[0] = 0;
+        source->portrait_state = -1;
+        dprintf(2,
+                "DD_RIG_PORTRAIT_REFUSED index=%zu source=%s "
+                "reason=native_key_limit len=%zu\n",
+                i, source->origin, key_len);
+      } else {
+        dprintf(2, "DD_RIG_PORTRAIT_REFUSED index=%zu source=%s\n", i,
+                source->origin);
+      }
       continue;
     }
     Handle previous = *target;
