@@ -250,6 +250,7 @@ int main(void) {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 static HMODULE loaded_plugin;
 static unsigned swaps;
 __declspec(dllexport) void SDL_GL_SwapWindow(void *window) {(void)window;++swaps;}
@@ -273,6 +274,19 @@ int wmain(void) {
    plugin=loaded_plugin;
  } else plugin=GetModuleHandleW(L"dd_engine_patch.dll");
  if(!plugin)return 10;
+ wchar_t deferred_log[4096]={0};
+ int check_deferred=GetEnvironmentVariableW(L"DD_EXPECT_DEFERRED_LOG",NULL,0)!=0;
+ if(check_deferred) {
+   DWORD mod_len=GetModuleFileNameW(plugin,deferred_log,4096);
+   if(!mod_len || mod_len>=4096)return 26;
+   wchar_t *sep=wcsrchr(deferred_log,L'\\');
+   wchar_t *slash=wcsrchr(deferred_log,L'/');
+   if(slash && (!sep || slash>sep))sep=slash;
+   if(!sep || (size_t)(sep+1-deferred_log)+20>=4096)return 26;
+   wcscpy(sep+1,L"dd_engine_patch.log");
+   /* DllMain must defer log file creation until a safe point outside loader lock. */
+   if(GetFileAttributesW(deferred_log)!=INVALID_FILE_ATTRIBUTES)return 27;
+ }
  volatile LONG *ready=(void*)GetProcAddress(plugin,"dd_windows_ready");
  const unsigned char *image=(const void*)GetModuleHandleW(NULL);
  int original=GetEnvironmentVariableW(L"DD_EXPECT_ORIGINAL",NULL,0)!=0;
@@ -296,7 +310,9 @@ int wmain(void) {
  if(image[DD_PALETTE_RVA]!=(original?0x48:0xe9))return 18;
  MEMORY_BASIC_INFORMATION info;
  if(!VirtualQuery(image+DD_RESOURCE_RVA,&info,sizeof(info)) || info.Protect!=PAGE_EXECUTE_READ)return 15;
+ if(check_deferred && no_render && GetFileAttributesW(deferred_log)!=INVALID_FILE_ATTRIBUTES)return 28;
  void (*init)(void)=(void*)GetProcAddress(plugin,"InitializeASI");init();
+ if(check_deferred && GetFileAttributesW(deferred_log)==INVALID_FILE_ATTRIBUTES)return 29;
  if(*ready!=(original?0:1))return 16;
  HANDLE thread=CreateThread(NULL,65536,worker,NULL,STACK_SIZE_PARAM_IS_A_RESERVATION,NULL);
  if(!thread)return 17;
@@ -425,6 +441,7 @@ int wmain(void) {
                 "DD_RIG_RUNTIME",
                 "DD_EXPECT_ORIGINAL",
                 "DD_EXPECT_CONFIGURED",
+                "DD_EXPECT_DEFERRED_LOG",
                 "DD_FIXTURE_DLL_PATH",
                 "DD_EXPECT_NO_RENDER",
                 "DD_EXPECT_UNSUPPORTED_SWAP",
@@ -451,6 +468,7 @@ int wmain(void) {
                 for case in (
                     "matching",
                     "configured",
+                    "configured_deferred_asi",
                     "signature",
                     "guard",
                     "rollback",
@@ -463,15 +481,17 @@ int wmain(void) {
                         log = module_dir / "dd_engine_patch.log"
                         configuration.unlink(missing_ok=True)
                         log.unlink(missing_ok=True)
-                        if case == "configured":
+                        if case in ("configured", "configured_deferred_asi"):
                             configuration.write_text(
                                 "[memory]\nresource_buffer_mib=64\ncache_initial_capacity=3\n"
                                 "[logging]\nlog_to_file=1\n"
                             )
                         candidate = bytearray(data)
                         case_environment = dict(mode_environment)
-                        if case == "render_disabled":
+                        if case in ("render_disabled", "configured_deferred_asi"):
                             case_environment.update(DD_NATIVE_RENDER="0", DD_EXPECT_NO_RENDER="1")
+                        if mode == "dll" and case in ("configured", "configured_deferred_asi"):
+                            case_environment["DD_EXPECT_DEFERRED_LOG"] = "1"
                         if case == "swap_guard":
                             position = raw + ((len(fixture.code) + 4095) & ~4095)
                             position += fixture.symbols["RENDER_SWAP"] - fixture.data_address
@@ -616,7 +636,7 @@ static BOOL fault_terminate(HANDLE process, UINT code) {{
                             cwd=root,
                             env=(
                                 dict(case_environment, DD_EXPECT_CONFIGURED="1")
-                                if case == "configured"
+                                if case in ("configured", "configured_deferred_asi")
                                 else case_environment
                                 if case in ("matching", "render_disabled")
                                 else dict(case_environment, DD_EXPECT_ORIGINAL="1")
@@ -637,13 +657,260 @@ static BOOL fault_terminate(HANDLE process, UINT code) {{
                             continue
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                         self.assertIn("OWN_DLL_FIXTURE_OK", result.stdout)
-                        if case == "configured":
-                            self.assertIn(
-                                "buffer_mib=64 cache_initial=3 log_to_file=1", log.read_text()
-                            )
-                            self.assertIn("DD_PATCH_APPLIED", log.read_text())
+                        if case in ("configured", "configured_deferred_asi"):
+                            log_text = log.read_text()
+                            self.assertIn("buffer_mib=64 cache_initial=3 log_to_file=1", log_text)
+                            self.assertIn("DD_PATCH_APPLIED", log_text)
                         else:
                             self.assertFalse(list(module_dir.glob("*.log")))
+
+    def test_thread_suspend_virtualalloc_fallback_and_prologue_retry(self):
+        compiler, runner = (os.getenv(n) for n in ("DD_WINDOWS_CC", "DD_WINDOWS_RUNNER"))
+        if not compiler or not runner:
+            self.skipTest("Set DD_WINDOWS_CC and DD_WINDOWS_RUNNER for native fixtures")
+        with tempfile.TemporaryDirectory(prefix="dd-win-threads-") as directory:
+            root = Path(directory)
+            source = root / "threads.c"
+            source.write_text(
+                r"""#ifndef _WIN32_WINNT
+#define _WIN32_WINNT 0x0600
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <tlhelp32.h>
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int intercept_active;
+static int fail_va_after = -1;
+static int va_calls, vf_calls, bad_free, switch_calls, prologue_hits_remaining;
+static uintptr_t prologue_hit_rip;
+
+static LPVOID mock_virtual_alloc(LPVOID addr, SIZE_T size, DWORD type,
+                                 DWORD protect) {
+  if (intercept_active) {
+    if (fail_va_after >= 0 && va_calls >= fail_va_after) {
+      SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+      return NULL;
+    }
+    ++va_calls;
+  }
+  return VirtualAlloc(addr, size, type, protect);
+}
+static BOOL mock_virtual_free(LPVOID addr, SIZE_T size, DWORD type) {
+  if (intercept_active) {
+    if (size != 0 || type != MEM_RELEASE)
+      ++bad_free;
+    ++vf_calls;
+  }
+  return VirtualFree(addr, size, type);
+}
+static BOOL mock_switch_to_thread(void) {
+  if (intercept_active)
+    ++switch_calls;
+  return SwitchToThread();
+}
+static BOOL mock_get_thread_context(HANDLE thread, LPCONTEXT context) {
+  BOOL ok = GetThreadContext(thread, context);
+  if (ok && intercept_active && prologue_hits_remaining > 0) {
+    --prologue_hits_remaining;
+    context->Rip = (DWORD64)prologue_hit_rip;
+  }
+  return ok;
+}
+
+/* Guarantee windows_patch.h never touches the C heap during peer suspension. */
+#define malloc DD_FORBIDDEN_MALLOC
+#define calloc DD_FORBIDDEN_CALLOC
+#define realloc DD_FORBIDDEN_REALLOC
+#define free DD_FORBIDDEN_FREE
+#define VirtualAlloc mock_virtual_alloc
+#define VirtualFree mock_virtual_free
+#define SwitchToThread mock_switch_to_thread
+#define GetThreadContext mock_get_thread_context
+#include "windows_patch.h"
+#undef malloc
+#undef calloc
+#undef realloc
+#undef free
+#undef VirtualAlloc
+#undef VirtualFree
+#undef SwitchToThread
+#undef GetThreadContext
+
+enum { WORKER_COUNT = 6 };
+static volatile LONG workers_active = 1;
+static volatile LONG worker_ticks[WORKER_COUNT];
+
+static DWORD WINAPI worker_fn(LPVOID arg) {
+  size_t index = (size_t)(uintptr_t)arg;
+  while (InterlockedCompareExchange(&workers_active, 1, 1)) {
+    InterlockedIncrement(&worker_ticks[index]);
+    Sleep(1);
+  }
+  return 0;
+}
+
+static void assert_workers_advance(size_t count) {
+  LONG snapshot[WORKER_COUNT];
+  for (size_t i = 0; i < count; ++i)
+    snapshot[i] = InterlockedCompareExchange(&worker_ticks[i], 0, 0);
+  for (unsigned wait = 0; wait < 2000; ++wait) {
+    size_t moved = 0;
+    for (size_t i = 0; i < count; ++i)
+      if (InterlockedCompareExchange(&worker_ticks[i], 0, 0) > snapshot[i])
+        ++moved;
+    if (moved == count)
+      return;
+    Sleep(1);
+  }
+  assert(0 && "worker thread remained suspended");
+}
+
+int main(void) {
+  unsigned char *code =
+      VirtualAlloc(NULL, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+  assert(code);
+  const unsigned char v0[8] = {0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90};
+  const unsigned char v1[8] = {0x48, 0x89, 0x5c, 0x24, 0x18, 0x90, 0x90, 0x90};
+  const unsigned char v2[8] = {0xe9, 0x11, 0x22, 0x33, 0x44, 0x90, 0x90, 0x90};
+  const unsigned char v3[8] = {0xe9, 0x55, 0x66, 0x77, 0x88, 0x90, 0x90, 0x90};
+  memcpy(code, v0, sizeof(v0));
+  DWORD previous = 0;
+  assert(VirtualProtect(code, 4096, PAGE_EXECUTE_READ, &previous));
+
+  size_t count = DD_WINDOWS_INLINE_THREADS < 16 ? WORKER_COUNT : 2;
+  HANDLE workers[WORKER_COUNT] = {0};
+  for (size_t i = 0; i < count; ++i) {
+    workers[i] = CreateThread(NULL, 0, worker_fn, (LPVOID)(uintptr_t)i, 0, NULL);
+    assert(workers[i]);
+  }
+  assert_workers_advance(count);
+
+  DdWindowsPatches plan = {0};
+  assert(windows_plan_edit(&plan, code, v1, sizeof(v1)));
+  va_calls = vf_calls = bad_free = switch_calls = 0;
+  fail_va_after = -1;
+  prologue_hits_remaining = 0;
+  intercept_active = 1;
+  int committed = windows_commit(&plan);
+  intercept_active = 0;
+  assert(committed == 1);
+  assert(memcmp(code, v1, sizeof(v1)) == 0);
+  assert(bad_free == 0 && va_calls == vf_calls);
+  MEMORY_BASIC_INFORMATION mbi;
+  assert(VirtualQuery(code, &mbi, sizeof(mbi)) &&
+         mbi.Protect == PAGE_EXECUTE_READ);
+  assert_workers_advance(count);
+
+  if (DD_WINDOWS_INLINE_THREADS >= 16) {
+    assert(va_calls == 0);
+  } else {
+    /* 6 peer threads > 2 inline slots -> grows 2->4->8 via VirtualAlloc. */
+    assert(va_calls >= 2);
+
+    /* VirtualAlloc failure on first spill cleanly refuses without patching. */
+    plan = (DdWindowsPatches){0};
+    assert(windows_plan_edit(&plan, code, v2, sizeof(v2)));
+    va_calls = vf_calls = bad_free = switch_calls = 0;
+    fail_va_after = 0;
+    intercept_active = 1;
+    committed = windows_commit(&plan);
+    intercept_active = 0;
+    assert(committed == 0 && va_calls == 0 && vf_calls == 0 && bad_free == 0);
+    assert(memcmp(code, v1, sizeof(v1)) == 0);
+    assert_workers_advance(count);
+
+    /* VirtualAlloc failure on second spill frees the first VirtualAlloc block. */
+    va_calls = vf_calls = bad_free = switch_calls = 0;
+    fail_va_after = 1;
+    intercept_active = 1;
+    committed = windows_commit(&plan);
+    intercept_active = 0;
+    assert(committed == 0 && va_calls == 1 && vf_calls == 1 && bad_free == 0);
+    assert(memcmp(code, v1, sizeof(v1)) == 0);
+    assert_workers_advance(count);
+
+    /* Transient Rip inside prologue succeeds within bounded SwitchToThread retries. */
+    va_calls = vf_calls = bad_free = switch_calls = 0;
+    fail_va_after = -1;
+    prologue_hit_rip = (uintptr_t)code + 2;
+    prologue_hits_remaining = 2;
+    intercept_active = 1;
+    committed = windows_commit(&plan);
+    intercept_active = 0;
+    assert(committed == 1 && switch_calls == 2 && va_calls >= 2 &&
+           va_calls == vf_calls && bad_free == 0);
+    assert(memcmp(code, v2, sizeof(v2)) == 0);
+    assert_workers_advance(count);
+
+    /* Persistent Rip inside prologue stops after DD_WINDOWS_PROLOGUE_RETRIES. */
+    plan = (DdWindowsPatches){0};
+    assert(windows_plan_edit(&plan, code, v3, sizeof(v3)));
+    va_calls = vf_calls = bad_free = switch_calls = 0;
+    prologue_hit_rip = (uintptr_t)code + 3;
+    prologue_hits_remaining = 100;
+    intercept_active = 1;
+    committed = windows_commit(&plan);
+    intercept_active = 0;
+    assert(committed == 0 && switch_calls == DD_WINDOWS_PROLOGUE_RETRIES &&
+           va_calls >= 2 && va_calls == vf_calls && bad_free == 0);
+    assert(memcmp(code, v2, sizeof(v2)) == 0);
+    assert_workers_advance(count);
+  }
+
+  InterlockedExchange(&workers_active, 0);
+  assert(WaitForMultipleObjects((DWORD)count, workers, TRUE, 5000) ==
+         WAIT_OBJECT_0);
+  for (size_t i = 0; i < count; ++i)
+    CloseHandle(workers[i]);
+  assert(VirtualFree(code, 0, MEM_RELEASE));
+  puts("OWN_WINDOWS_PATCH_THREADS_OK");
+  return 0;
+}
+""",
+                encoding="utf-8",
+            )
+            for label, extra in (
+                ("inline_default", []),
+                ("virtualalloc_fallback", ["-DDD_WINDOWS_INLINE_THREADS=2"]),
+            ):
+                with self.subTest(case=label):
+                    binary = root / f"threads_{label}.exe"
+                    subprocess.run(
+                        [
+                            compiler,
+                            "-std=c11",
+                            "-O2",
+                            "-Wall",
+                            "-Wextra",
+                            "-Werror",
+                            "-I",
+                            str(WINDOWS_NATIVE),
+                            *extra,
+                            str(source),
+                            "-o",
+                            str(binary),
+                        ],
+                        check=True,
+                    )
+                    result = subprocess.run(
+                        [runner, str(binary)],
+                        cwd=root,
+                        env=dict(
+                            os.environ,
+                            WINEDEBUG="-all",
+                            WINEDLLOVERRIDES="winemenubuilder.exe=d",
+                        ),
+                        capture_output=True,
+                        text=True,
+                        timeout=60,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertIn("OWN_WINDOWS_PATCH_THREADS_OK", result.stdout)
 
 
 if __name__ == "__main__":

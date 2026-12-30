@@ -214,11 +214,7 @@ __declspec(dllexport) struct {
   DWORD requested, applied, error;
 } dd_patch_status = {sizeof(dd_patch_status), 0, 0, 0, 0};
 
-static int windows_option(const char *name) {
-  char value[16];
-  DWORD length = GetEnvironmentVariableA(name, value, sizeof(value));
-  return !length || length >= sizeof(value) || strcmp(value, "0");
-}
+static int windows_option(const char *name) { return dd_windows_option(name); }
 static int windows_guard_sites(const DdWindowsImage *image,
                                const WindowsSite *sites, size_t count) {
   for (size_t i = 0; i < count; ++i) {
@@ -237,19 +233,26 @@ static int windows_guard_sites(const DdWindowsImage *image,
 }
 #include "windows_render.h"
 #include "windows_resource.h"
+static int windows_load_rig_map(void) {
+  wchar_t map_wide[4096];
+  DWORD length = GetEnvironmentVariableW(L"DD_RIG_MAP", map_wide, 4096);
+  if (!length)
+    return 1;
+  if (length >= 4096)
+    return 0;
+  FILE *file = _wfopen(map_wide, L"r");
+  if (!file)
+    return 0;
+  int valid = read_routes(file);
+  fclose(file);
+  return valid;
+}
 static int windows_rig_plan(DdWindowsPatches *plan, unsigned char **allocated) {
   runtime_enabled = 1;
   preserve_palette_sources = 1;
-  const char *map = getenv("DD_RIG_MAP");
-  if (map && *map) {
-    FILE *file = fopen(map, "r");
-    if (!file)
-      return 0;
-    int valid = read_routes(file);
-    fclose(file);
-    if (!valid)
-      return 0;
-  }
+  if (GetEnvironmentVariableW(L"DD_RIG_MAP", NULL, 0) &&
+      !windows_load_rig_map())
+    return 0;
   native_new = (void *)(native_address(DD_NATIVE_NEW));
   resource_name = windows_resource_name;
   set_animation = (void *)(native_address(DD_SET_ANIMATION));
@@ -398,16 +401,23 @@ refused:
           (unsigned long)dd_patch_status.requested);
   InterlockedExchange(&dd_patch_status.state, -1);
 }
-/* ASI loaders may call this after LoadLibrary; initialization is idempotent. */
-__declspec(dllexport) void InitializeASI(void) { windows_initialize_patch(); }
+/* ASI loaders may call this after LoadLibrary; initialization is idempotent.
+ * Flushes any startup log lines that were deferred under the loader lock. */
+__declspec(dllexport) void InitializeASI(void) {
+  windows_initialize_patch();
+  dd_log_flush();
+}
 BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved) {
   (void)reserved;
   if (reason == DLL_PROCESS_ATTACH) {
     (void)DisableThreadLibraryCalls(instance);
     /* Ordinary DLL loaders only call LoadLibrary. Finish the guarded edits
        before returning, without spawning a thread or waiting under loader lock.
+       Keep file logging deferred until after DllMain returns.
      */
+    dd_log_defer_enter();
     windows_initialize_patch();
+    dd_log_defer_leave();
   }
   return TRUE;
 }

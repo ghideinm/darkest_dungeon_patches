@@ -3,7 +3,6 @@
 #include <windows.h>
 
 #include <stdint.h>
-#include <stdlib.h>
 #include <string.h>
 #include <tlhelp32.h>
 
@@ -150,14 +149,43 @@ static int windows_write_plan(DdWindowsPatches *plan) {
   return 0;
 }
 
+#ifndef DD_WINDOWS_INLINE_THREADS
+#define DD_WINDOWS_INLINE_THREADS 128U
+#endif
+_Static_assert(DD_WINDOWS_INLINE_THREADS > 0,
+               "DD_WINDOWS_INLINE_THREADS must be positive");
+enum { DD_WINDOWS_PROLOGUE_RETRIES = 3 };
+
 typedef struct {
   HANDLE handle;
   int suspended;
 } DdWindowsThread;
 typedef struct {
+  DdWindowsThread inline_threads[DD_WINDOWS_INLINE_THREADS];
   DdWindowsThread *threads;
+  DdWindowsThread *allocated;
   size_t count, capacity;
 } DdWindowsThreads;
+
+static int windows_threads_grow(DdWindowsThreads *peers) {
+  size_t capacity = peers->capacity ? peers->capacity * 2 : 8;
+  if (capacity < peers->capacity ||
+      capacity > SIZE_MAX / sizeof(*peers->threads))
+    return 0;
+  size_t bytes = capacity * sizeof(*peers->threads);
+  DdWindowsThread *grown =
+      VirtualAlloc(NULL, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+  if (!grown)
+    return 0;
+  if (peers->count)
+    memcpy(grown, peers->threads, peers->count * sizeof(*peers->threads));
+  if (peers->allocated)
+    (void)VirtualFree(peers->allocated, 0, MEM_RELEASE);
+  peers->threads = grown;
+  peers->allocated = grown;
+  peers->capacity = capacity;
+  return 1;
+}
 
 static void windows_resume_threads(DdWindowsThreads *peers) {
   for (size_t i = 0; i < peers->count; ++i) {
@@ -165,15 +193,38 @@ static void windows_resume_threads(DdWindowsThreads *peers) {
       (void)ResumeThread(peers->threads[i].handle);
     CloseHandle(peers->threads[i].handle);
   }
-  free(peers->threads);
+  if (peers->allocated)
+    (void)VirtualFree(peers->allocated, 0, MEM_RELEASE);
+  peers->threads = NULL;
+  peers->allocated = NULL;
+  peers->count = 0;
+  peers->capacity = 0;
+}
+
+static int windows_rip_in_plan(const DdWindowsPatches *plan, uintptr_t rip) {
+  for (size_t j = 0; j < plan->count; ++j) {
+    uintptr_t start = (uintptr_t)plan->edits[j].address;
+    /* At the first byte the incoming state also fits the replacement. A
+     * thread midway through a replaced prologue must finish before retry.
+     */
+    if (rip > start && rip - start < plan->edits[j].length)
+      return 1;
+  }
+  return 0;
 }
 
 /* A generic DLL loader can enter while the main thread is already reading
  * resources. Freeze peers for the guarded write/rollback only. Collect handles
- * and allocate storage first: never enter the C heap while peers are stopped.
+ * into fixed stack storage first and spill via VirtualAlloc if needed, avoiding
+ * the C/process heap locks entirely while under loader lock or with peers
+ * stopped.
  */
 static int windows_suspend_threads(const DdWindowsPatches *plan,
                                    DdWindowsThreads *peers) {
+  peers->threads = peers->inline_threads;
+  peers->allocated = NULL;
+  peers->count = 0;
+  peers->capacity = DD_WINDOWS_INLINE_THREADS;
   HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
   if (snapshot == INVALID_HANDLE_VALUE)
     return 0;
@@ -183,22 +234,6 @@ static int windows_suspend_threads(const DdWindowsPatches *plan,
   int valid = Thread32First(snapshot, &entry) != 0;
   while (valid) {
     if (entry.th32OwnerProcessID == process && entry.th32ThreadID != current) {
-      if (peers->count == peers->capacity) {
-        size_t capacity = peers->capacity ? peers->capacity * 2 : 8;
-        if (capacity < peers->capacity ||
-            capacity > SIZE_MAX / sizeof(*peers->threads)) {
-          valid = 0;
-          break;
-        }
-        void *grown =
-            realloc(peers->threads, capacity * sizeof(*peers->threads));
-        if (!grown) {
-          valid = 0;
-          break;
-        }
-        peers->threads = grown;
-        peers->capacity = capacity;
-      }
       HANDLE thread = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
                                      THREAD_QUERY_LIMITED_INFORMATION,
                                  FALSE, entry.th32ThreadID);
@@ -208,8 +243,14 @@ static int windows_suspend_threads(const DdWindowsPatches *plan,
           valid = 0;
           break;
         }
-      } else
+      } else {
+        if (peers->count == peers->capacity && !windows_threads_grow(peers)) {
+          CloseHandle(thread);
+          valid = 0;
+          break;
+        }
         peers->threads[peers->count++] = (DdWindowsThread){thread, 0};
+      }
     }
     if (!Thread32Next(snapshot, &entry)) {
       valid = GetLastError() == ERROR_NO_MORE_FILES;
@@ -219,27 +260,31 @@ static int windows_suspend_threads(const DdWindowsPatches *plan,
   CloseHandle(snapshot);
   if (!valid)
     return 0;
+  unsigned prologue_retries = 0;
   for (size_t i = 0; i < peers->count; ++i) {
     DdWindowsThread *thread = peers->threads + i;
-    if (SuspendThread(thread->handle) == (DWORD)-1) {
-      DWORD exit_code;
-      if (GetExitCodeThread(thread->handle, &exit_code) &&
-          exit_code != STILL_ACTIVE)
-        continue;
-      return 0;
-    }
-    thread->suspended = 1;
-    CONTEXT context = {0};
-    context.ContextFlags = CONTEXT_CONTROL;
-    if (!GetThreadContext(thread->handle, &context))
-      return 0;
-    for (size_t j = 0; j < plan->count; ++j) {
-      uintptr_t start = (uintptr_t)plan->edits[j].address;
-      /* At the first byte the incoming state also fits the replacement. A
-       * thread midway through a replaced prologue must finish before retry.
-       */
-      if (context.Rip > start && context.Rip < start + plan->edits[j].length)
+    for (;;) {
+      if (SuspendThread(thread->handle) == (DWORD)-1) {
+        DWORD exit_code;
+        if (GetExitCodeThread(thread->handle, &exit_code) &&
+            exit_code != STILL_ACTIVE)
+          break;
         return 0;
+      }
+      thread->suspended = 1;
+      CONTEXT context = {0};
+      context.ContextFlags = CONTEXT_CONTROL;
+      if (!GetThreadContext(thread->handle, &context))
+        return 0;
+      if (!windows_rip_in_plan(plan, (uintptr_t)context.Rip))
+        break;
+      if (prologue_retries >= DD_WINDOWS_PROLOGUE_RETRIES)
+        return 0;
+      if (ResumeThread(thread->handle) == (DWORD)-1)
+        return 0;
+      thread->suspended = 0;
+      ++prologue_retries;
+      (void)SwitchToThread();
     }
   }
   return 1;
