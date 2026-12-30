@@ -106,7 +106,13 @@ jobs:
             exit 1
           fi
           "$WINE_BIN" --version
+          SYSROOT="${{ runner.temp }}/dd_toolchain/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64/x86_64-w64-mingw32"
+          if [ ! -d "$SYSROOT/include" ]; then
+            echo "::error::Windows sysroot headers not found at $SYSROOT/include"
+            exit 1
+          fi
           echo "DD_WINDOWS_CC=${{ runner.temp }}/dd_toolchain/llvm-mingw-20261020-ucrt-ubuntu-22.04-x86_64/bin/x86_64-w64-mingw32-clang" >> "$GITHUB_ENV"
+          echo "DD_WINDOWS_SYSROOT=$SYSROOT" >> "$GITHUB_ENV"
           echo "DD_WINDOWS_RUNNER=$WINE_BIN" >> "$GITHUB_ENV"
           echo "WINEPREFIX=${{ runner.temp }}/wineprefix" >> "$GITHUB_ENV"
           echo "WINEDEBUG=-all" >> "$GITHUB_ENV"
@@ -118,6 +124,55 @@ jobs:
             -Wl,--no-insert-timestamp -I src/native/windows \
             -shared src/native/common/skin_rig_patch.c -lm \
             -o "${{ runner.temp }}/dd_engine_patch.dll"
+
+      - name: Run Windows clang-tidy static analysis
+        run: |
+          uvx clang-tidy==23.1.6 src/native/common/*.c --warnings-as-errors='*' -- \
+            -std=c11 -Wall -Wextra -Werror \
+            --target=x86_64-w64-mingw32 \
+            --sysroot="$DD_WINDOWS_SYSROOT" \
+            -I src/native/windows
+          uvx clang-tidy==23.1.6 src/native/common/*.c --warnings-as-errors='*' -- \
+            -std=c11 -Wall -Wextra -Werror \
+            --target=x86_64-w64-mingw32 \
+            --sysroot="$DD_WINDOWS_SYSROOT" \
+            -I src/native/windows \
+            -DDD_RIG_RUNTIME_TEST
+
+      - name: Resolve pinned WinMM proxy metadata
+        id: proxy-meta
+        run: |
+          PYTHONPATH=src uv run --locked python - <<'PY' >> "$GITHUB_OUTPUT"
+          from darkest_dungeon_patches import windows_proxy
+
+          print(f"version={windows_proxy.PROXY_VERSION}")
+          print(f"archive_sha256={windows_proxy.ARCHIVE_SHA256}")
+          print(f"proxy_sha256={windows_proxy.PROXY_SHA256}")
+          PY
+
+      - name: Cache pinned WinMM proxy DLL
+        id: proxy-cache
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/dd_proxy
+          key: winmm-proxy-${{ steps.proxy-meta.outputs.version }}-${{ steps.proxy-meta.outputs.archive_sha256 }}-${{ steps.proxy-meta.outputs.proxy_sha256 }}
+
+      - name: Acquire and verify pinned WinMM proxy DLL
+        env:
+          PROXY_PATH: ${{ runner.temp }}/dd_proxy/winmm.dll
+        run: |
+          PYTHONPATH=src uv run --locked python - <<'PY'
+          import os
+          from pathlib import Path
+
+          from darkest_dungeon_patches import windows_proxy
+
+          output = Path(os.environ["PROXY_PATH"])
+          output.parent.mkdir(parents=True, exist_ok=True)
+          source = output if output.is_file() else None
+          windows_proxy.acquire(output, source)
+          PY
+          echo "DD_WINDOWS_PROXY=$PROXY_PATH" >> "$GITHUB_ENV"
 
       - name: Run full regression suite including Windows fixtures
         run: uv run --locked manage.py test
