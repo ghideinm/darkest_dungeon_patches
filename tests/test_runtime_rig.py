@@ -1400,28 +1400,29 @@ void dd_runtime_test_io_counts(unsigned *dirs, unsigned *opens, unsigned *stats)
 class RigDiscoveryHardeningTest(unittest.TestCase):
     """Sanitizer-backed tests for long UTF-8 paths, cwd fallback, and edge guards."""
 
-    def compile_and_run(self, root, name, code, extra_flags=(), args=()):
+    def compile_and_run(
+        self,
+        root,
+        name,
+        code,
+        extra_flags=(),
+        args=(),
+        sanitizer="-fsanitize=address,undefined",
+    ):
         source = root / f"{name}.c"
         binary = root / name
         source.write_text(code, encoding="utf-8")
-        subprocess.run(
-            [
-                "clang",
-                "-std=c11",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-fsanitize=address,undefined",
-                *extra_flags,
-                str(source),
-                "-ldl",
-                "-lm",
-                "-o",
-                str(binary),
-            ],
-            check=True,
-            timeout=COMPILE_TIMEOUT,
-        )
+        cmd = [
+            "clang",
+            "-std=c11",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+        ]
+        if sanitizer:
+            cmd.append(sanitizer)
+        cmd.extend([*extra_flags, str(source), "-ldl", "-lm", "-o", str(binary)])
+        subprocess.run(cmd, check=True, timeout=COMPILE_TIMEOUT)
         return subprocess.run(
             [str(binary), *args],
             cwd=root,
@@ -2060,6 +2061,550 @@ int main(void) {
                 extra_flags=("-DDD_PALETTE_CASE_INSENSITIVE_TEST",),
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_actor_and_preview_slot_pointer_collision_isolation(self):
+        with tempfile.TemporaryDirectory(prefix="dd-ptr-collision-") as directory:
+            root = Path(directory)
+            code = (
+                '#define DD_RIG_RUNTIME_TEST\n#include "'
+                + (COMMON_NATIVE / "skin_rig_patch.c").as_posix()
+                + '"\n#include <assert.h>\n'
+                + r"""
+static unsigned char fake_klass[0x200];
+static Handle native_handle = {0, 1, NULL};
+static unsigned char restored_sprite[0x40];
+static const char *restored_anim = "idle";
+static const char *restored_anim_ptr;
+static unsigned discard_calls, native_new_calls;
+
+static void *mock_new(const Handles *h, int flag) {
+  (void)h;
+  (void)flag;
+  ++native_new_calls;
+  restored_anim_ptr = restored_anim;
+  void *anim_slot = &restored_anim_ptr;
+  memcpy(restored_sprite + DD_SPRITE_ANIMATION_OFFSET, &anim_slot,
+         sizeof(anim_slot));
+  return restored_sprite;
+}
+static void mock_set_anim(void *s, const char *n, int l, int f) {
+  (void)s;
+  (void)n;
+  (void)l;
+  (void)f;
+}
+static float mock_anim_len(void *s, const char *n) {
+  (void)s;
+  (void)n;
+  return 1.0f;
+}
+static void mock_set_time(void *s, float t) {
+  (void)s;
+  (void)t;
+}
+static const char *mock_anim_name(void *s) {
+  (void)s;
+  return "idle";
+}
+static void mock_discard(void **s) {
+  assert(s && *s == (void *)0x2222);
+  ++discard_calls;
+}
+int main(void) {
+  base = 0;
+  runtime_enabled = 1;
+  native_symbols.values[DD_ACTOR_SPRITE_FIELD] = 0x100;
+  native_symbols.values[DD_ANIMATION_LENGTH] = (uintptr_t)mock_anim_len;
+  native_symbols.values[DD_SET_TIME] = (uintptr_t)mock_set_time;
+  native_symbols.values[DD_ANIMATION_NAME] = (uintptr_t)mock_anim_name;
+  native_symbols.values[DD_DISCARD_SPRITE] = (uintptr_t)mock_discard;
+  native_new = mock_new;
+  set_animation = mock_set_anim;
+
+  Handles handles = {&native_handle, &native_handle + 1, &native_handle + 1};
+  memcpy(fake_klass + DD_CLASS_HANDLES_OFFSET, &handles, sizeof(handles));
+
+  /* Same raw address used as both an actor pointer and a preview void** slot. */
+  void *shared_buf[64] = {0};
+  void *actor_addr = (void *)shared_buf;
+  void **slot_addr = shared_buf;
+
+  ActorSprite *a = actor_sprite_slot(actor_addr, 1);
+  assert(a && actor_sprite_count == 1 && preview_slot_count == 0);
+  a->sprite = (void *)0x1111;
+  a->routed = 0;
+  a->pending = 1;
+  a->fallback_initialized = 1;
+
+  *slot_addr = (void *)0x2222;
+  assert(remember_custom_preview(slot_addr, (void *)0x2222));
+  assert(actor_sprite_count == 1 && preview_slot_count == 1);
+
+  /* Writing preview slot must not mutate the actor state at the same address. */
+  ActorSprite *a_after_preview = actor_sprite_slot(actor_addr, 0);
+  PreviewSlot *p_entry = preview_slot(slot_addr, 0);
+  assert(a_after_preview == a);
+  assert(a_after_preview->sprite == (void *)0x1111 &&
+         a_after_preview->routed == 0 && a_after_preview->pending == 1 &&
+         a_after_preview->fallback_initialized == 1);
+  assert(p_entry && p_entry->sprite == (void *)0x2222 && p_entry->routed == 1);
+
+  /* Mutating actor state must not mutate the preview slot at the same address. */
+  remember_actor_sprite(actor_addr, (void *)0x3333);
+  assert(a->sprite == (void *)0x3333 && a->routed == 1 && a->pending == 0);
+  assert(p_entry->sprite == (void *)0x2222 && p_entry->routed == 1);
+
+  /* Restoring native preview updates preview_slots without touching actor_sprites. */
+  assert(restore_native_preview(slot_addr, fake_klass) == 1);
+  assert(native_new_calls == 1 && discard_calls == 1);
+  assert(*slot_addr == restored_sprite);
+  assert(p_entry->routed == 0 && p_entry->sprite == restored_sprite);
+  assert(a->sprite == (void *)0x3333 && a->routed == 1 &&
+         a->fallback_initialized == 1);
+
+  clear_routes();
+  assert(actor_sprite_count == 0 && preview_slot_count == 0);
+  assert(!actor_sprite_slot(actor_addr, 0) && !preview_slot(slot_addr, 0));
+  return 0;
+}
+"""
+            )
+            result = self.compile_and_run(root, "ptr_collision", code)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_non_hero_actors_do_not_enter_actor_sprites_table(self):
+        with tempfile.TemporaryDirectory(prefix="dd-non-hero-") as directory:
+            root = Path(directory)
+            code = (
+                '#define DD_RIG_RUNTIME_TEST\n#include "'
+                + (COMMON_NATIVE / "skin_rig_patch.c").as_posix()
+                + '"\n#include <assert.h>\n'
+                + r"""
+static unsigned char monster_klass[0x100], prop_klass[0x100];
+static unsigned colour_calls, preview_calls;
+
+static void *get_monster_class(void *a) {
+  (void)a;
+  return monster_klass;
+}
+static void *get_prop_class(void *a) {
+  (void)a;
+  return prop_klass;
+}
+static unsigned mock_colour_count(void *k) {
+  return k == monster_klass ? 1 : 0;
+}
+static const char *mock_colour_path(void *k, unsigned i) {
+  return (k == monster_klass && i == 0) ? "monsters/skeleton/skeleton_A/"
+                                        : NULL;
+}
+static void mock_original_colour(void *a, int c) {
+  (void)a;
+  (void)c;
+  assert(override_route == NULL);
+  ++colour_calls;
+}
+static void mock_original_preview(void *p, void *a) {
+  (void)p;
+  (void)a;
+  assert(override_route == NULL);
+  ++preview_calls;
+}
+int main(void) {
+  base = 0;
+  runtime_enabled = 1;
+  native_symbols.values[DD_ACTOR_SPRITE_FIELD] = 0x100;
+  colour_count = mock_colour_count;
+  colour_path = mock_colour_path;
+  original_colour = mock_original_colour;
+  original_preview = mock_original_preview;
+
+  unsigned char monster[0xc00] = {0}, prop[0xc00] = {0};
+  void *monster_vt[8] = {0}, *prop_vt[8] = {0};
+  monster_vt[DD_CLASS_VTABLE_OFFSET / sizeof(void *)] =
+      (void *)get_monster_class;
+  prop_vt[DD_CLASS_VTABLE_OFFSET / sizeof(void *)] = (void *)get_prop_class;
+  void *mvt = monster_vt, *pvt = prop_vt;
+  memcpy(monster, &mvt, sizeof(mvt));
+  memcpy(prop, &pvt, sizeof(pvt));
+  void *fake_sprite = (void *)0x5555;
+  memcpy(monster + 0x100, &fake_sprite, sizeof(fake_sprite));
+  memcpy(prop + 0x100, &fake_sprite, sizeof(fake_sprite));
+
+  change_colour(monster, 0);
+  change_colour(prop, 0);
+  change_preview((void *)0x1, monster);
+  change_preview((void *)0x1, prop);
+
+  assert(colour_calls == 2 && preview_calls == 2);
+  assert(actor_sprite_count == 0 && preview_slot_count == 0);
+  assert(!actor_sprite_slot(monster, 0) && !actor_sprite_slot(prop, 0));
+
+  clear_routes();
+  return 0;
+}
+"""
+            )
+            result = self.compile_and_run(root, "non_hero", code)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_actor_sprite_limit_refuses_new_pending_and_preserves_live_fallback(self):
+        with tempfile.TemporaryDirectory(prefix="dd-actor-limit-") as directory:
+            root = Path(directory)
+            code = (
+                '#define DD_RIG_RUNTIME_TEST\n#include "'
+                + (COMMON_NATIVE / "skin_rig_patch.c").as_posix()
+                + '"\n#include <assert.h>\n'
+                + r"""
+static unsigned char hero_klass[0x200];
+static void *storage_ptr;
+static unsigned colour_calls;
+
+static void *get_hero_class(void *a) {
+  (void)a;
+  return hero_klass;
+}
+static unsigned mock_colour_count(void *k) {
+  (void)k;
+  return 4;
+}
+static const char *mock_colour_path(void *k, unsigned i) {
+  (void)k;
+  static const char *paths[4] = {"heroes/alpha/alpha_A/",
+                                 "heroes/alpha/alpha_B/",
+                                 "heroes/alpha/alpha_C/",
+                                 "heroes/alpha/alpha_D/"};
+  return i < 4 ? paths[i] : NULL;
+}
+static void *mock_native_new(const Handles *h, int flag) {
+  (void)h;
+  (void)flag;
+  return (void *)0xfeed;
+}
+static void mock_original_colour(void *a, int c) {
+  memcpy((char *)a + DD_ACTOR_COLOUR_OFFSET, &c, sizeof(c));
+  ++colour_calls;
+}
+static void init_actor(unsigned char buf[0xc00], void *vt_ptr, void *sprite) {
+  memset(buf, 0, 0xc00);
+  memcpy(buf, &vt_ptr, sizeof(vt_ptr));
+  memcpy(buf + 0x100, &sprite, sizeof(sprite));
+}
+int main(void) {
+  base = 0;
+  runtime_enabled = 1;
+  native_symbols.values[DD_STORAGE] = (uintptr_t)&storage_ptr;
+  native_symbols.values[DD_ACTOR_SPRITE_FIELD] = 0x100;
+  colour_count = mock_colour_count;
+  colour_path = mock_colour_path;
+  native_new = mock_native_new;
+  original_colour = mock_original_colour;
+
+  void *vt[8] = {0};
+  vt[DD_CLASS_VTABLE_OFFSET / sizeof(void *)] = (void *)get_hero_class;
+
+  /* 1. Create a live constructor-fallback hero actor (routed=0, fallback_initialized=1). */
+  unsigned char fallback_actor[0xc00], unknown_a[0xc00], unknown_b[0xc00];
+  init_actor(fallback_actor, vt, NULL);
+  const Route *route = NULL;
+  Handle orig_h = {0, 1, NULL};
+  Handles orig = {&orig_h, &orig_h + 1, &orig_h + 1};
+  void *fb_sprite = construct_actor_sprite(&orig, 7, fallback_actor, &route);
+  assert(fb_sprite == (void *)0xfeed && route == NULL);
+  memcpy(fallback_actor + 0x100, &fb_sprite, sizeof(fb_sprite));
+  apply_native_colour(fallback_actor, 0);
+
+  ActorSprite *fb_entry = actor_sprite_slot(fallback_actor, 0);
+  assert(fb_entry && actor_sprite_count == 1);
+  assert(native_actor_sprite(fallback_actor) == 1);
+  assert(fb_entry->fallback_initialized == 1 && !fb_entry->routed &&
+         !fb_entry->pending);
+  assert(retry_native_actor(fallback_actor, 1) == 1);
+
+  /* 2. Fill actor_sprites up to DD_ACTOR_SPRITE_LIMIT. */
+  for (size_t i = 1; i < DD_ACTOR_SPRITE_LIMIT; ++i) {
+    void *synthetic = (void *)(uintptr_t)(0x100000 + i * 16);
+    ActorSprite *e = actor_sprite_slot(synthetic, 1);
+    assert(e != NULL);
+  }
+  assert(actor_sprite_count == DD_ACTOR_SPRITE_LIMIT);
+
+  /* 3. New unknown actors are refused pending adoption without eviction. */
+  init_actor(unknown_a, vt, (void *)0xaaaa);
+  init_actor(unknown_b, vt, (void *)0xbbbb);
+  assert(late_actor_sprite(unknown_a) == 0);
+  assert(actor_sprite_count == DD_ACTOR_SPRITE_LIMIT);
+  assert(actor_sprite_slot(unknown_a, 0) == NULL);
+
+  unsigned before_colour = colour_calls;
+  change_colour(unknown_b, 0);
+  assert(colour_calls == before_colour + 1);
+  assert(actor_sprite_count == DD_ACTOR_SPRITE_LIMIT);
+  assert(actor_sprite_slot(unknown_b, 0) == NULL);
+
+  /* 4. Live fallback actor was NOT evicted and remains fully functional. */
+  assert(actor_sprite_slot(fallback_actor, 0) == fb_entry);
+  assert(fb_entry->fallback_initialized == 1 && !fb_entry->routed);
+  assert(native_actor_sprite(fallback_actor) == 1);
+  assert(retry_native_actor(fallback_actor, 2) == 1);
+  /* Address reuse of an existing tracked actor still succeeds at limit. */
+  assert(actor_sprite_slot(fallback_actor, 1) == fb_entry);
+  assert(actor_sprite_count == DD_ACTOR_SPRITE_LIMIT);
+
+  /* 5. After clear_routes, count resets and new pending adoption works again. */
+  clear_routes();
+  assert(actor_sprite_count == 0);
+  assert(late_actor_sprite(unknown_a) == 1);
+  assert(actor_sprite_count == 1 && actor_sprite_slot(unknown_a, 0)->pending);
+
+  clear_routes();
+  return 0;
+}
+"""
+            )
+            result = self.compile_and_run(root, "actor_limit", code)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stderr.count("DD_RIG_ACTOR_ADOPT_REFUSED"), 1, result.stderr)
+            self.assertIn("reason=limit", result.stderr)
+
+    def test_multithreaded_stress_actor_preview_route_and_catalog_tables(self):
+        with tempfile.TemporaryDirectory(prefix="dd-mt-stress-") as directory:
+            root = Path(directory)
+            # Detect whether clang ThreadSanitizer works in this environment.
+            probe_src = root / "tsan_probe.c"
+            probe_bin = root / "tsan_probe"
+            probe_src.write_text(
+                "#include <pthread.h>\n"
+                "static void *fn(void *p) { return p; }\n"
+                "int main(void) {\n"
+                "  pthread_t t;\n"
+                "  pthread_create(&t, 0, fn, 0);\n"
+                "  pthread_join(t, 0);\n"
+                "  return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            probe_compile = subprocess.run(
+                [
+                    "clang",
+                    "-std=c11",
+                    "-fsanitize=thread",
+                    "-pthread",
+                    str(probe_src),
+                    "-o",
+                    str(probe_bin),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=COMPILE_TIMEOUT,
+            )
+            tsan_ok = (
+                probe_compile.returncode == 0
+                and subprocess.run(
+                    [str(probe_bin)],
+                    capture_output=True,
+                    text=True,
+                    timeout=RUN_TIMEOUT,
+                ).returncode
+                == 0
+            )
+            sanitizer = "-fsanitize=thread" if tsan_ok else "-fsanitize=address,undefined"
+
+            (root / "heroes/alpha").mkdir(parents=True, exist_ok=True)
+            for i in range(4):
+                origin = f"mods/mod_{i}/"
+                self.write_rig(
+                    root, f"{origin}heroes/alpha/anim", action="idle", pages=("idle.png",)
+                )
+                self.write_file(root, f"{origin}heroes/alpha/alpha_A/anim/idle.png")
+
+            code = (
+                '#define DD_RIG_RUNTIME_TEST\n#include "'
+                + (COMMON_NATIVE / "skin_rig_patch.c").as_posix()
+                + '"\n#include <assert.h>\n#include <stdatomic.h>\n'
+                + r"""
+static unsigned char fake_storage[0x40];
+static void *storage_ptr = fake_storage;
+static void *manager_ptr = (void *)0x20;
+static atomic_int start_flag;
+static unsigned char actor_pool[64][0x140];
+static void *preview_pool[64];
+static SkinCatalog cat_a = {.signature = 101};
+static SkinCatalog cat_b = {.signature = 202};
+
+static unsigned mock_colour_count(void *k) {
+  (void)k;
+  return 1;
+}
+static const char *mock_colour_path(void *k, unsigned i) {
+  (void)k;
+  return i == 0 ? "heroes/alpha/alpha_A/" : NULL;
+}
+static void mock_match_device(NativeFileMatch *files, void *dev,
+                              const char *dir, const char *pat, int d, int o,
+                              int f) {
+  (void)dev;
+  (void)dir;
+  (void)pat;
+  (void)d;
+  (void)o;
+  (void)f;
+  *files = (NativeFileMatch){0};
+  assert(append_file_name(files, "alpha_A"));
+}
+static void mock_destroy_match(NativeFileMatch *files) {
+  free(files->begin);
+  *files = (NativeFileMatch){0};
+}
+static unsigned mock_alt_count(void *dev) {
+  (void)dev;
+  return 0;
+}
+static const void *mock_alt_root(void *dev, unsigned i) {
+  (void)dev;
+  (void)i;
+  return NULL;
+}
+static bool resolve_passthrough(void *s, int mount, const char *req, char *out,
+                                unsigned cap) {
+  (void)s;
+  (void)mount;
+  assert(req[0] == '>');
+  return dd_copy(out, cap, req + 1);
+}
+static void wait_start(void) {
+  while (!atomic_load_explicit(&start_flag, memory_order_acquire)) {
+  }
+}
+static void *catalog_worker(void *arg) {
+  size_t tid = (size_t)(uintptr_t)arg;
+  wait_start();
+  for (size_t iter = 0; iter < 80; ++iter) {
+    void *klass = (void *)(uintptr_t)(0x4000 + ((iter + tid) % 8) * 16);
+    SkinCatalog *cat = source_catalog(klass);
+    assert(cat && cat->count == 1);
+  }
+  return NULL;
+}
+static void *actor_worker(void *arg) {
+  size_t tid = (size_t)(uintptr_t)arg;
+  wait_start();
+  for (size_t iter = 0; iter < 400; ++iter) {
+    size_t idx = (iter + tid * 7) % 64;
+    void *actor = actor_pool[idx];
+    void *sprite = (void *)(uintptr_t)(0x1000 + idx);
+    assert(actor_sprite_slot(actor, 1) != NULL);
+    (void)native_actor_sprite(actor);
+    (void)late_actor_sprite(actor);
+    if ((iter & 1) == 0)
+      remember_actor_sprite(actor, sprite);
+  }
+  return NULL;
+}
+static void *preview_worker(void *arg) {
+  size_t tid = (size_t)(uintptr_t)arg;
+  wait_start();
+  for (size_t iter = 0; iter < 400; ++iter) {
+    size_t idx = (iter + tid * 5) % 64;
+    void **slot = &preview_pool[idx];
+    void *sprite = (void *)(uintptr_t)(0x2000 + idx);
+    assert(preview_slot(slot, 1) != NULL);
+    assert(remember_custom_preview(slot, sprite));
+    /* Also collide with actor_pool addresses as preview slots. */
+    void **colliding = (void **)actor_pool[idx];
+    assert(remember_custom_preview(colliding, sprite));
+  }
+  return NULL;
+}
+static void *runtime_route_worker(void *arg) {
+  size_t tid = (size_t)(uintptr_t)arg;
+  static const char *origins[4] = {"mods/mod_0/", "mods/mod_1/", "mods/mod_2/",
+                                   "mods/mod_3/"};
+  wait_start();
+  for (size_t iter = 0; iter < 80; ++iter) {
+    const char *origin = origins[(iter + tid) % 4];
+    const SkinCatalog *cat = ((iter + tid) & 1) ? &cat_a : &cat_b;
+    const Route *r = runtime_route("heroes/alpha/alpha_A", origin, cat);
+    assert(r && r->plan && r->plan->count == 1);
+  }
+  return NULL;
+}
+static void *append_route_worker(void *arg) {
+  size_t tid = (size_t)(uintptr_t)arg;
+  Route scope = {0};
+  assert(dd_copy(scope.hero, sizeof(scope.hero), "heroes/beta"));
+  wait_start();
+  for (size_t iter = 0; iter < 120; ++iter) {
+    Route value = {0};
+    snprintf(value.skin, sizeof(value.skin), "heroes/beta/beta_%zu_%zu", tid,
+             iter);
+    assert(dd_copy(value.hero, sizeof(value.hero), "heroes/beta"));
+    assert(dd_copy(value.group, sizeof(value.group), "stress"));
+    snprintf(value.prefix, sizeof(value.prefix), "p%zu_%zu.", tid, iter);
+    assert(append_route(&value) != NULL);
+    (void)route_for_name("p0_0.idle.skel", &scope);
+  }
+  return NULL;
+}
+int main(void) {
+  base = 0;
+  runtime_enabled = 1;
+  dd_config.cache_initial_capacity = 4;
+  native_symbols.values[DD_STORAGE] = (uintptr_t)&storage_ptr;
+  native_symbols.values[DD_RESOURCE] = (uintptr_t)&manager_ptr;
+  native_symbols.values[DD_ACTOR_SPRITE_FIELD] = 0x100;
+  void *dev = (void *)0x55;
+  memcpy(fake_storage + DD_STORAGE_DATA_DEVICE_OFFSET, &dev, sizeof(dev));
+  colour_count = mock_colour_count;
+  colour_path = mock_colour_path;
+  match_device = mock_match_device;
+  destroy_match = mock_destroy_match;
+  alternate_count = mock_alt_count;
+  alternate_root = mock_alt_root;
+  full_path = resolve_passthrough;
+
+  for (size_t i = 0; i < 64; ++i) {
+    void *sprite = (void *)(uintptr_t)(0x1000 + i);
+    memcpy(actor_pool[i] + 0x100, &sprite, sizeof(sprite));
+  }
+
+  pthread_t threads[10];
+  assert(!pthread_create(&threads[0], NULL, actor_worker, (void *)0));
+  assert(!pthread_create(&threads[1], NULL, actor_worker, (void *)1));
+  assert(!pthread_create(&threads[2], NULL, preview_worker, (void *)2));
+  assert(!pthread_create(&threads[3], NULL, preview_worker, (void *)3));
+  assert(!pthread_create(&threads[4], NULL, runtime_route_worker, (void *)4));
+  assert(!pthread_create(&threads[5], NULL, runtime_route_worker, (void *)5));
+  assert(!pthread_create(&threads[6], NULL, append_route_worker, (void *)6));
+  assert(!pthread_create(&threads[7], NULL, append_route_worker, (void *)7));
+  assert(!pthread_create(&threads[8], NULL, catalog_worker, (void *)8));
+  assert(!pthread_create(&threads[9], NULL, catalog_worker, (void *)9));
+
+  atomic_store_explicit(&start_flag, 1, memory_order_release);
+  for (size_t i = 0; i < 10; ++i)
+    assert(!pthread_join(threads[i], NULL));
+
+  assert(actor_sprite_count == 64);
+  assert(preview_slot_count == 128);
+  assert(route_count >= 244);
+  assert(catalog_count == 8);
+
+  clear_routes();
+  clear_catalogs();
+  return 0;
+}
+"""
+            )
+            result = self.compile_and_run(
+                root,
+                "mt_stress",
+                code,
+                extra_flags=("-pthread",),
+                sanitizer=sanitizer,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotIn("ThreadSanitizer", result.stderr)
+            self.assertNotIn("AddressSanitizer", result.stderr)
 
 
 if __name__ == "__main__":

@@ -426,11 +426,10 @@ static const Route *runtime_route(const char *skin, const char *origin,
   /* Fast path: reuse a previously resolved route matching the live catalog
    * signature so repeated panel opens and colour clicks avoid all disk I/O. */
   if (catalog && origin) {
-    for (size_t i = 0; i < route_count; ++i)
-      if (routes[i]->plan && routes[i]->has_catalog_signature &&
-          routes[i]->catalog_signature == catalog->signature &&
-          !strcmp(routes[i]->skin, skin) && !strcmp(routes[i]->origin, origin))
-        return routes[i];
+    const Route *cached =
+        find_cached_runtime_route(catalog->signature, skin, origin);
+    if (cached)
+      return cached;
   }
   DdGameRoot game_root;
   game_root.state = 0;
@@ -573,42 +572,19 @@ static const Route *runtime_route(const char *skin, const char *origin,
   }
 resolved:
   sort_plan(&plan);
-  for (size_t i = 0; i < route_count; ++i)
-    if (!strcmp(routes[i]->skin, skin) &&
-        !strcmp(routes[i]->origin, origin ? origin : "") &&
-        same_plan(routes[i]->plan, &plan)) {
-      if (catalog) {
-        routes[i]->catalog_signature = catalog->signature;
-        routes[i]->has_catalog_signature = 1;
-      }
-      free(plan.entries);
-      return routes[i];
-    }
-  RigPlan *owned = malloc(sizeof(*owned));
-  if (!owned) {
-    free(plan.entries);
-    dprintf(2, "DD_RIG_SOURCE_REFUSED skin=%s reason=allocation\n", skin);
-    return NULL;
-  }
-  *owned = plan;
-  Route value = {.catalog_signature = catalog ? catalog->signature : 0,
-                 .has_catalog_signature = catalog != NULL,
-                 .plan = owned};
-  snprintf(value.skin, sizeof(value.skin), "%s", skin);
-  snprintf(value.origin, sizeof(value.origin), "%s", origin ? origin : "");
-  memcpy(value.hero, skin, (size_t)(separator - skin));
-  memcpy(value.group, "runtime", sizeof("runtime"));
-  Route *route = append_route(&value);
+  int created = 0;
+  const Route *route = publish_runtime_route(
+      skin, origin, skin, (size_t)(separator - skin), catalog != NULL,
+      catalog ? catalog->signature : 0, &plan, &created);
   if (!route) {
-    free(owned->entries);
-    free(owned);
     dprintf(2, "DD_RIG_SOURCE_REFUSED skin=%s reason=allocation\n", skin);
     return NULL;
   }
-  dprintf(2,
-          "DD_RIG_SOURCE_RESOLVED skin=%s source=%s resources=%zu first=%s\n",
-          skin, origin && *origin ? origin : "base", plan.count,
-          plan.entries[0].key);
+  if (created)
+    dprintf(2,
+            "DD_RIG_SOURCE_RESOLVED skin=%s source=%s resources=%zu first=%s\n",
+            skin, origin && *origin ? origin : "base", route->plan->count,
+            route->plan->entries[0].key);
   return route;
 }
 

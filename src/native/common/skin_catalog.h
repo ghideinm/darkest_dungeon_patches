@@ -19,6 +19,7 @@ static SkinCatalog **catalogs;
 static size_t catalog_count, catalog_capacity;
 #ifdef DD_RIG_RUNTIME_TEST
 static void clear_catalogs(void) {
+  dd_rig_lock();
   for (size_t i = 0; i < catalog_count; ++i) {
     free(catalogs[i]->entries);
     free(catalogs[i]);
@@ -26,6 +27,7 @@ static void clear_catalogs(void) {
   free(catalogs);
   catalogs = NULL;
   catalog_count = catalog_capacity = 0;
+  dd_rig_unlock();
 }
 #endif
 
@@ -300,9 +302,15 @@ static SkinCatalog *source_catalog(void *klass) {
     signature = hash_bytes(signature, root + DD_ALT_ROOT_ARCHIVE_OFFSET,
                            DD_ALT_ROOT_HASH_TAIL);
   }
-  for (size_t i = 0; i < catalog_count; ++i)
-    if (catalogs[i]->klass == klass && catalogs[i]->signature == signature)
-      return catalogs[i];
+  dd_rig_lock();
+  for (size_t i = 0; catalogs && i < catalog_count; ++i)
+    if (catalogs[i] && catalogs[i]->klass == klass &&
+        catalogs[i]->signature == signature) {
+      SkinCatalog *cached = catalogs[i];
+      dd_rig_unlock();
+      return cached;
+    }
+  dd_rig_unlock();
   SkinCatalog *owned = calloc(1, sizeof(*owned));
   if (!owned) {
     dprintf(2, "DD_RIG_PALETTE_CATALOG_REFUSED class=%p reason=allocation\n",
@@ -342,7 +350,18 @@ static SkinCatalog *source_catalog(void *klass) {
     dprintf(2, "DD_RIG_PALETTE_ENTRY class=%p index=%zu skin=%s source=%s\n",
             klass, i, owned->entries[i].skin,
             *owned->entries[i].origin ? owned->entries[i].origin : "base");
+  dd_rig_lock();
+  for (size_t i = 0; catalogs && i < catalog_count; ++i)
+    if (catalogs[i] && catalogs[i]->klass == klass &&
+        catalogs[i]->signature == signature) {
+      SkinCatalog *existing = catalogs[i];
+      dd_rig_unlock();
+      free(owned->entries);
+      free(owned);
+      return existing;
+    }
   if (catalog_count == SIZE_MAX) {
+    dd_rig_unlock();
     free(owned->entries);
     free(owned);
     return NULL;
@@ -351,12 +370,14 @@ static SkinCatalog *source_catalog(void *klass) {
       grow_array(catalogs, &catalog_capacity, catalog_count + 1,
                  sizeof(*catalogs), dd_config.cache_initial_capacity);
   if (!grown) {
+    dd_rig_unlock();
     free(owned->entries);
     free(owned);
     return NULL;
   }
   catalogs = grown;
   catalogs[catalog_count++] = owned;
+  dd_rig_unlock();
   return owned;
 }
 static int visible_catalog_colour(const SkinCatalog *catalog, int requested,
@@ -409,8 +430,10 @@ static int skin_colour(void *actor, int requested, SkinCatalog **out_catalog) {
   return catalog ? masked_catalog_colour(actor, catalog, requested) : requested;
 }
 static int runtime_actor(void *actor) {
+  if (!actor || !colour_count || !colour_path)
+    return 0;
   void *klass = actor_class(actor);
-  if (!colour_count(klass))
+  if (!klass || !colour_count(klass))
     return 0;
   const char *skin = colour_path(klass, 0);
   return skin && !strncmp(skin, "heroes/", 7);

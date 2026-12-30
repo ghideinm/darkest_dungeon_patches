@@ -1,4 +1,7 @@
 #define _GNU_SOURCE
+#if defined(_WIN32) && !defined(_WIN32_WINNT)
+#define _WIN32_WINNT 0x0600
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <limits.h>
@@ -21,6 +24,7 @@
 #include "../linux/linux_patch.h"
 #include <dlfcn.h>
 #include <link.h>
+#include <pthread.h>
 #include <sys/mman.h>
 #endif
 
@@ -132,11 +136,16 @@ static const Route *find_route_catalog(void *actor, int colour,
     const SkinSource *source = catalog->entries + colour;
     return runtime_route(source->skin, source->origin, catalog);
   }
-  for (size_t i = 0; i < route_count; ++i)
-    if (strlen(routes[i]->skin) == skin_length &&
-        !strncmp(skin, routes[i]->skin, skin_length))
-      return routes[i];
-  return NULL;
+  const Route *matched = NULL;
+  dd_rig_lock();
+  for (size_t i = 0; routes && i < route_count; ++i)
+    if (routes[i] && strlen(routes[i]->skin) == skin_length &&
+        !strncmp(skin, routes[i]->skin, skin_length)) {
+      matched = routes[i];
+      break;
+    }
+  dd_rig_unlock();
+  return matched;
 }
 static const Route *find_route(void *actor, int colour) {
   return find_route_catalog(actor, colour, NULL);
@@ -234,9 +243,12 @@ static void *create_actor_sprite(const Handles *original, int flag, void *klass,
 static int native_actor_sprite(void *actor) {
   if (!runtime_enabled)
     return 0;
-  const ActorSprite *entry = actor_sprite_slot(actor, 0);
-  return !entry || !entry->routed ||
-         entry->sprite != pointer_at(actor, DD_ACTOR_SPRITE_OFFSET);
+  void *sprite = pointer_at(actor, DD_ACTOR_SPRITE_OFFSET);
+  dd_rig_lock();
+  const ActorSprite *entry = actor_sprite_slot_locked(actor, 0);
+  int native = !entry || !entry->routed || entry->sprite != sprite;
+  dd_rig_unlock();
+  return native;
 }
 /* A pending entry remains native for preview/fallback purposes until the
  * existing colour hook has validated the route and, for a loaded actor,
@@ -248,44 +260,67 @@ static int late_actor_sprite(void *actor) {
   if (!runtime_enabled)
     return 0;
   void *sprite = pointer_at(actor, DD_ACTOR_SPRITE_OFFSET);
-  ActorSprite *entry = actor_sprite_slot(actor, 0);
-  if (entry)
-    return entry->pending && entry->sprite == sprite;
-  if (actor_tracking_failed)
-    return 0;
-  entry = actor_sprite_slot(actor, 1);
-  if (!entry)
-    return 0;
-  entry->pending = 1;
-  entry->sprite = sprite;
-  dprintf(2, "DD_RIG_ACTOR_ADOPT_PENDING actor=%p sprite=%p\n", actor, sprite);
-  return 1;
+  int adopted = 0, limit_log = 0, result = 0;
+  dd_rig_lock();
+  ActorSprite *entry = actor_sprite_slot_locked(actor, 0);
+  if (entry) {
+    result = entry->pending && entry->sprite == sprite;
+  } else if (!actor_tracking_failed) {
+    if (actor_sprite_count >= DD_ACTOR_SPRITE_LIMIT) {
+      if (!actor_limit_logged) {
+        actor_limit_logged = 1;
+        limit_log = 1;
+      }
+    } else {
+      entry = actor_sprite_slot_locked(actor, 1);
+      if (entry) {
+        entry->pending = 1;
+        entry->sprite = sprite;
+        adopted = 1;
+        result = 1;
+      }
+    }
+  }
+  dd_rig_unlock();
+  if (adopted)
+    dprintf(2, "DD_RIG_ACTOR_ADOPT_PENDING actor=%p sprite=%p\n", actor,
+            sprite);
+  else if (limit_log)
+    dprintf(2, "DD_RIG_ACTOR_ADOPT_REFUSED actor=%p reason=limit limit=%zu\n",
+            actor, (size_t)DD_ACTOR_SPRITE_LIMIT);
+  return result;
 }
 static void *construct_actor_sprite(const Handles *original, int flag,
                                     void *actor, const Route **route) {
-  ActorSprite *entry = actor_sprite_slot(actor, 1);
+  dd_rig_lock();
+  ActorSprite *entry = actor_sprite_slot_locked(actor, 1);
   if (entry) {
     entry->routed = 0;
     entry->pending = 0;
     entry->fallback_initialized = 0;
     entry->sprite = NULL;
   }
+  dd_rig_unlock();
   *route =
       entry ? find_route(actor, int_at(actor, DD_ACTOR_COLOUR_OFFSET)) : NULL;
   void *sprite = create_actor_sprite(original, flag, actor_class(actor), route);
   if (entry) {
+    dd_rig_lock();
     entry->sprite = sprite;
     entry->routed = sprite && *route;
+    dd_rig_unlock();
   }
   return sprite;
 }
 static void remember_actor_sprite(void *actor, void *sprite) {
-  ActorSprite *entry = actor_sprite_slot(actor, 0);
+  dd_rig_lock();
+  ActorSprite *entry = actor_sprite_slot_locked(actor, 0);
   if (entry) {
     entry->sprite = sprite;
     entry->routed = 1;
     entry->pending = 0;
   }
+  dd_rig_unlock();
 }
 static int sprite_matches(void *sprite, const Route *route) {
   if (!sprite)
@@ -398,15 +433,25 @@ static void sync_portraits_with_catalog(void *actor, SkinCatalog *catalog) {
   game_root.state = 0;
   for (size_t i = 0; i < catalog->count; ++i) {
     SkinSource *source = catalog->entries + i;
-    if (!*source->origin || source->portrait_state < 0)
+    if (!*source->origin)
       continue;
-    if (source->portrait_state == 0) {
+    char key[513] = {0};
+    dd_rig_lock();
+    int state = source->portrait_state;
+    if (state > 0)
+      memcpy(key, source->portrait_key, sizeof(key));
+    dd_rig_unlock();
+    if (state < 0)
+      continue;
+    if (state == 0) {
       const char *hero = source->skin + strlen("heroes/");
       const char *separator = strchr(hero, '/');
       char request[512], actual[512];
       if (!separator) {
+        dd_rig_lock();
         source->portrait_key[0] = 0;
         source->portrait_state = -1;
+        dd_rig_unlock();
         continue;
       }
       int length =
@@ -416,8 +461,10 @@ static void sync_portraits_with_catalog(void *actor, SkinCatalog *catalog) {
         dprintf(2,
                 "DD_RIG_PORTRAIT_REFUSED index=%zu source=%s reason=too_long\n",
                 i, source->origin);
+        dd_rig_lock();
         source->portrait_key[0] = 0;
         source->portrait_state = -1;
+        dd_rig_unlock();
         continue;
       }
       int found = pinned_texture(actual, source->origin, request,
@@ -425,23 +472,36 @@ static void sync_portraits_with_catalog(void *actor, SkinCatalog *catalog) {
       if (found < 0)
         continue; /* Do not negative-cache transient stat or root errors. */
       if (!found) {
+        dd_rig_lock();
         source->portrait_key[0] = 0;
         source->portrait_state = -1;
+        dd_rig_unlock();
         continue;
       }
-      int key_len = snprintf(source->portrait_key, sizeof(source->portrait_key),
-                             ">%s", actual);
-      if (key_len < 0 || (size_t)key_len >= sizeof(source->portrait_key)) {
+      int key_len = snprintf(key, sizeof(key), ">%s", actual);
+      if (key_len < 0 || (size_t)key_len >= sizeof(key)) {
         dprintf(2,
                 "DD_RIG_PORTRAIT_REFUSED index=%zu source=%s reason=too_long\n",
                 i, source->origin);
+        dd_rig_lock();
         source->portrait_key[0] = 0;
         source->portrait_state = -1;
+        dd_rig_unlock();
         continue;
       }
-      source->portrait_state = 1;
+      dd_rig_lock();
+      if (source->portrait_state == 0) {
+        memcpy(source->portrait_key, key, (size_t)key_len + 1);
+        source->portrait_state = 1;
+      } else if (source->portrait_state < 0) {
+        state = -1;
+      } else {
+        memcpy(key, source->portrait_key, sizeof(key));
+      }
+      dd_rig_unlock();
+      if (state < 0)
+        continue;
     }
-    const char *key = source->portrait_key;
     Handle *target = view->begin + i;
     const char *name = resource_name(manager, target);
     if (name && !strcmp(name, key))
@@ -453,8 +513,10 @@ static void sync_portraits_with_catalog(void *actor, SkinCatalog *catalog) {
       release_spine(&loaded);
       size_t key_len = strlen(key);
       if (key_len >= 256) {
+        dd_rig_lock();
         source->portrait_key[0] = 0;
         source->portrait_state = -1;
+        dd_rig_unlock();
         dprintf(2,
                 "DD_RIG_PORTRAIT_REFUSED index=%zu source=%s "
                 "reason=native_key_limit len=%zu\n",
@@ -482,18 +544,25 @@ static void apply_colour(void *actor, int colour, const Route *route,
     sync_portraits_with_catalog(actor, catalog);
 }
 static int retry_native_actor(void *actor, int requested) {
-  const ActorSprite *entry = actor_sprite_slot(actor, 0);
-  return entry && entry->fallback_initialized && !entry->routed &&
-         entry->sprite &&
-         entry->sprite == pointer_at(actor, DD_ACTOR_SPRITE_OFFSET) &&
-         requested >= 0 && requested != int_at(actor, DD_ACTOR_COLOUR_OFFSET);
+  void *sprite = pointer_at(actor, DD_ACTOR_SPRITE_OFFSET);
+  int current = int_at(actor, DD_ACTOR_COLOUR_OFFSET);
+  dd_rig_lock();
+  const ActorSprite *entry = actor_sprite_slot_locked(actor, 0);
+  int retry = entry && entry->fallback_initialized && !entry->routed &&
+              entry->sprite && entry->sprite == sprite && requested >= 0 &&
+              requested != current;
+  dd_rig_unlock();
+  return retry;
 }
 static void apply_native_colour(void *actor, int colour) {
   apply_colour(actor, colour, NULL, NULL);
-  ActorSprite *entry = actor_sprite_slot(actor, 0);
+  void *sprite = pointer_at(actor, DD_ACTOR_SPRITE_OFFSET);
+  dd_rig_lock();
+  ActorSprite *entry = actor_sprite_slot_locked(actor, 0);
   if (entry && !entry->routed && !entry->pending && entry->sprite &&
-      entry->sprite == pointer_at(actor, DD_ACTOR_SPRITE_OFFSET))
+      entry->sprite == sprite)
     entry->fallback_initialized = 1;
+  dd_rig_unlock();
 }
 static void apply_preview(void *panel, void *actor, const Route *route,
                           SkinCatalog *catalog) {
@@ -526,8 +595,12 @@ static int prepare_preview_idle(void *sprite) {
  * sprite, restore the class's native handles before previewing a native actor.
  */
 static int restore_native_preview(void **slot, void *klass) {
-  ActorSprite *entry = actor_sprite_slot(slot, 0);
-  if (!entry || !entry->routed || entry->sprite != *slot)
+  void *current = *slot;
+  dd_rig_lock();
+  PreviewSlot *entry = preview_slot_locked(slot, 0);
+  int need_restore = entry && entry->routed && entry->sprite == current;
+  dd_rig_unlock();
+  if (!need_restore)
     return 1;
   const Handles *handles =
       (const void *)((const char *)klass + DD_CLASS_HANDLES_OFFSET);
@@ -540,20 +613,31 @@ static int restore_native_preview(void **slot, void *klass) {
   }
   void *old = *slot;
   *slot = sprite;
-  entry->routed = 0;
-  entry->sprite = sprite;
+  dd_rig_lock();
+  entry = preview_slot_locked(slot, 0);
+  if (entry) {
+    entry->routed = 0;
+    entry->sprite = sprite;
+  }
+  dd_rig_unlock();
   discard_sprite(old);
   return 1;
 }
 static int remember_custom_preview(void **slot, void *sprite) {
-  ActorSprite *entry = actor_sprite_slot(slot, 1);
-  if (!entry)
-    return 0;
-  entry->routed = 1;
-  entry->sprite = sprite;
-  return 1;
+  dd_rig_lock();
+  PreviewSlot *entry = preview_slot_locked(slot, 1);
+  if (entry) {
+    entry->routed = 1;
+    entry->sprite = sprite;
+  }
+  dd_rig_unlock();
+  return entry != NULL;
 }
 static void change_colour(void *actor, int requested) {
+  if (runtime_enabled && !runtime_actor(actor)) {
+    apply_colour(actor, requested, NULL, NULL);
+    return;
+  }
   int late = late_actor_sprite(actor);
   int native = native_actor_sprite(actor) && !late;
   if (native && !retry_native_actor(actor, requested)) {
@@ -632,6 +716,10 @@ static void change_colour(void *actor, int requested) {
     apply_native_colour(actor, requested);
 }
 static void change_preview(void *panel, void *actor) {
+  if (runtime_enabled && !runtime_actor(actor)) {
+    apply_preview(panel, actor, NULL, NULL);
+    return;
+  }
   if (late_actor_sprite(actor))
     change_colour(actor, int_at(actor, DD_ACTOR_COLOUR_OFFSET));
   int native = native_actor_sprite(actor);
@@ -780,11 +868,14 @@ void dd_runtime_test_bind_colour(void (*apply)(void *, int)) {
 void dd_runtime_test_change_colour(void *actor, int colour) {
   /* This adapter tests colour selection without constructing a physical sprite.
    */
-  ActorSprite *entry = actor_sprite_slot(actor, 1);
+  void *sprite = pointer_at(actor, DD_ACTOR_SPRITE_OFFSET);
+  dd_rig_lock();
+  ActorSprite *entry = actor_sprite_slot_locked(actor, 1);
   if (entry) {
-    entry->sprite = pointer_at(actor, DD_ACTOR_SPRITE_OFFSET);
+    entry->sprite = sprite;
     entry->routed = 1;
   }
+  dd_rig_unlock();
   change_colour(actor, colour);
 }
 const char *dd_runtime_test_actor_skin(void *actor, int colour) {

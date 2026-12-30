@@ -4,6 +4,23 @@
 /* Core route/rig data structures, dynamic storage helpers, atlas/skeleton
  * directory matching, and legacy DD_RIG_MAP parsing. Included by
  * skin_rig_patch.c. */
+#ifdef _WIN32
+static SRWLOCK dd_rig_state_lock = SRWLOCK_INIT;
+static inline void dd_rig_lock(void) {
+  AcquireSRWLockExclusive(&dd_rig_state_lock);
+}
+static inline void dd_rig_unlock(void) {
+  ReleaseSRWLockExclusive(&dd_rig_state_lock);
+}
+#else
+static pthread_mutex_t dd_rig_state_lock = PTHREAD_MUTEX_INITIALIZER;
+static inline void dd_rig_lock(void) {
+  (void)pthread_mutex_lock(&dd_rig_state_lock);
+}
+static inline void dd_rig_unlock(void) {
+  (void)pthread_mutex_unlock(&dd_rig_state_lock);
+}
+#endif
 typedef struct {
   int index, generation;
   void *cached;
@@ -49,40 +66,112 @@ static void *grow_array(void *data, size_t *capacity, size_t count,
 /* Constructor fallbacks are initialized by the original colour hook before an
  * explicit colour change can recover them. A tracking allocation failure
  * disables adoption of unknown actors: they might be unrecorded fallbacks.
+ * Actor and preview slot states live in separate fixed-bucket hash tables so
+ * reused pointer addresses cannot cross-talk between actor and preview slots.
  */
+enum {
+  DD_ACTOR_SPRITE_BUCKETS = 256,
+  DD_ACTOR_SPRITE_LIMIT = 16384,
+  DD_PREVIEW_SLOT_BUCKETS = 64,
+};
 typedef struct ActorSprite {
   void *actor, *sprite;
   int routed, pending, fallback_initialized;
   struct ActorSprite *next;
 } ActorSprite;
-static ActorSprite *actor_sprites;
+typedef struct PreviewSlot {
+  void **slot;
+  void *sprite;
+  int routed;
+  struct PreviewSlot *next;
+} PreviewSlot;
+static ActorSprite *actor_sprites[DD_ACTOR_SPRITE_BUCKETS];
+static size_t actor_sprite_count;
+static PreviewSlot *preview_slots[DD_PREVIEW_SLOT_BUCKETS];
+static size_t preview_slot_count;
 #ifndef DD_PATCH_SELFTEST
 static int actor_tracking_failed;
-static ActorSprite *actor_sprite_slot(void *actor, int create) {
-  for (ActorSprite *entry = actor_sprites; entry; entry = entry->next)
+static int actor_limit_logged;
+static size_t pointer_bucket(const void *key, size_t buckets) {
+  uintptr_t value = (uintptr_t)key;
+  value ^= value >> 33;
+  value *= UINT64_C(0xff51afd7ed558ccd);
+  value ^= value >> 33;
+  return (size_t)(value & (buckets - 1));
+}
+static ActorSprite *actor_sprite_slot_locked(void *actor, int create) {
+  size_t bucket = pointer_bucket(actor, DD_ACTOR_SPRITE_BUCKETS);
+  for (ActorSprite *entry = actor_sprites[bucket]; entry; entry = entry->next)
     if (entry->actor == actor)
       return entry;
-  if (!create)
+  if (!create || actor_sprite_count >= DD_ACTOR_SPRITE_LIMIT)
     return NULL;
   ActorSprite *entry = calloc(1, sizeof(*entry));
   if (entry) {
     entry->actor = actor;
-    entry->next = actor_sprites;
-    actor_sprites = entry;
-  } else
+    entry->next = actor_sprites[bucket];
+    actor_sprites[bucket] = entry;
+    ++actor_sprite_count;
+  } else {
     actor_tracking_failed = 1;
+  }
+  return entry;
+}
+static inline ActorSprite *actor_sprite_slot(void *actor, int create) {
+  dd_rig_lock();
+  ActorSprite *entry = actor_sprite_slot_locked(actor, create);
+  dd_rig_unlock();
+  return entry;
+}
+static PreviewSlot *preview_slot_locked(void **slot, int create) {
+  size_t bucket = pointer_bucket(slot, DD_PREVIEW_SLOT_BUCKETS);
+  for (PreviewSlot *entry = preview_slots[bucket]; entry; entry = entry->next)
+    if (entry->slot == slot)
+      return entry;
+  if (!create)
+    return NULL;
+  PreviewSlot *entry = calloc(1, sizeof(*entry));
+  if (entry) {
+    entry->slot = slot;
+    entry->next = preview_slots[bucket];
+    preview_slots[bucket] = entry;
+    ++preview_slot_count;
+  }
+  return entry;
+}
+static inline PreviewSlot *preview_slot(void **slot, int create) {
+  dd_rig_lock();
+  PreviewSlot *entry = preview_slot_locked(slot, create);
+  dd_rig_unlock();
   return entry;
 }
 #endif
 static void clear_routes(void) {
+  dd_rig_lock();
 #ifndef DD_PATCH_SELFTEST
   actor_tracking_failed = 0;
+  actor_limit_logged = 0;
 #endif
-  while (actor_sprites) {
-    ActorSprite *next = actor_sprites->next;
-    free(actor_sprites);
-    actor_sprites = next;
+  for (size_t i = 0; i < DD_ACTOR_SPRITE_BUCKETS; ++i) {
+    ActorSprite *entry = actor_sprites[i];
+    while (entry) {
+      ActorSprite *next = entry->next;
+      free(entry);
+      entry = next;
+    }
+    actor_sprites[i] = NULL;
   }
+  actor_sprite_count = 0;
+  for (size_t i = 0; i < DD_PREVIEW_SLOT_BUCKETS; ++i) {
+    PreviewSlot *entry = preview_slots[i];
+    while (entry) {
+      PreviewSlot *next = entry->next;
+      free(entry);
+      entry = next;
+    }
+    preview_slots[i] = NULL;
+  }
+  preview_slot_count = 0;
   for (size_t i = 0; i < route_count; ++i) {
     if (routes[i]->plan) {
       free(routes[i]->plan->entries);
@@ -93,8 +182,9 @@ static void clear_routes(void) {
   free(routes);
   routes = NULL;
   route_count = route_capacity = 0;
+  dd_rig_unlock();
 }
-static Route *append_route(const Route *value) {
+static Route *append_route_locked(const Route *value) {
   if (route_count == SIZE_MAX)
     return NULL;
   Route **grown = grow_array(routes, &route_capacity, route_count + 1,
@@ -107,6 +197,12 @@ static Route *append_route(const Route *value) {
     return NULL;
   *route = *value;
   routes[route_count++] = route;
+  return route;
+}
+static inline Route *append_route(const Route *value) {
+  dd_rig_lock();
+  Route *route = append_route_locked(value);
+  dd_rig_unlock();
   return route;
 }
 
@@ -297,6 +393,68 @@ static int same_plan(const RigPlan *a, const RigPlan *b) {
         strcmp(a->entries[i].palette, b->entries[i].palette))
       return 0;
   return 1;
+}
+static const Route *find_cached_runtime_route(uint64_t signature,
+                                              const char *skin,
+                                              const char *origin) {
+  const Route *found = NULL;
+  dd_rig_lock();
+  for (size_t i = 0; routes && i < route_count; ++i)
+    if (routes[i] && routes[i]->plan && routes[i]->has_catalog_signature &&
+        routes[i]->catalog_signature == signature &&
+        !strcmp(routes[i]->skin, skin) && !strcmp(routes[i]->origin, origin)) {
+      found = routes[i];
+      break;
+    }
+  dd_rig_unlock();
+  return found;
+}
+static const Route *publish_runtime_route(const char *skin, const char *origin,
+                                          const char *hero, size_t hero_length,
+                                          int has_signature, uint64_t signature,
+                                          RigPlan *plan, int *created) {
+  const char *origin_text = origin ? origin : "";
+  *created = 0;
+  dd_rig_lock();
+  for (size_t i = 0; routes && i < route_count; ++i)
+    if (routes[i] && !strcmp(routes[i]->skin, skin) &&
+        !strcmp(routes[i]->origin, origin_text) &&
+        same_plan(routes[i]->plan, plan)) {
+      if (has_signature) {
+        routes[i]->catalog_signature = signature;
+        routes[i]->has_catalog_signature = 1;
+      }
+      const Route *existing = routes[i];
+      dd_rig_unlock();
+      free(plan->entries);
+      plan->entries = NULL;
+      return existing;
+    }
+  RigPlan *owned = malloc(sizeof(*owned));
+  if (!owned) {
+    dd_rig_unlock();
+    free(plan->entries);
+    plan->entries = NULL;
+    return NULL;
+  }
+  *owned = *plan;
+  Route value = {.catalog_signature = has_signature ? signature : 0,
+                 .has_catalog_signature = has_signature,
+                 .plan = owned};
+  snprintf(value.skin, sizeof(value.skin), "%s", skin);
+  snprintf(value.origin, sizeof(value.origin), "%s", origin_text);
+  memcpy(value.hero, hero, hero_length);
+  memcpy(value.group, "runtime", sizeof("runtime"));
+  Route *route = append_route_locked(&value);
+  dd_rig_unlock();
+  if (!route) {
+    free(owned->entries);
+    free(owned);
+    plan->entries = NULL;
+    return NULL;
+  }
+  *created = 1;
+  return route;
 }
 #endif
 typedef struct {
@@ -501,14 +659,19 @@ static const Route *route_for_name(const char *name, const Route *scope) {
   leaf = leaf ? leaf + 1 : name;
   const Route *best = NULL;
   size_t length = 0;
-  for (size_t i = 0; i < route_count; ++i) {
-    size_t n = strlen(routes[i]->prefix);
-    if (same_hero(scope, routes[i]) && n > length &&
-        !strncmp(leaf, routes[i]->prefix, n)) {
-      best = routes[i];
+  dd_rig_lock();
+  for (size_t i = 0; routes && i < route_count; ++i) {
+    const Route *candidate = routes[i];
+    if (!candidate)
+      continue;
+    size_t n = strlen(candidate->prefix);
+    if (same_hero(scope, candidate) && n > length &&
+        !strncmp(leaf, candidate->prefix, n)) {
+      best = candidate;
       length = n;
     }
   }
+  dd_rig_unlock();
   return best;
 }
 static int valid_token(const char *text) {
@@ -546,20 +709,33 @@ static int read_routes(FILE *file) {
     memcpy(route.hero, route.skin, length);
     if (!valid_token(route.hero + 7))
       return 0;
-    for (size_t i = 0; i < route_count; ++i) {
-      if (!strcmp(routes[i]->skin, route.skin))
-        return 0;
+    dd_rig_lock();
+    int duplicate = 0;
+    for (size_t i = 0; routes && i < route_count; ++i) {
+      if (!routes[i])
+        continue;
+      if (!strcmp(routes[i]->skin, route.skin)) {
+        duplicate = 1;
+        break;
+      }
       if (same_hero(routes[i], &route) &&
           ((!strcmp(routes[i]->group, route.group) &&
             strcmp(routes[i]->prefix, route.prefix)) ||
            (!strcmp(routes[i]->prefix, route.prefix) &&
-            strcmp(routes[i]->group, route.group))))
-        return 0;
+            strcmp(routes[i]->group, route.group)))) {
+        duplicate = 1;
+        break;
+      }
     }
-    if (!append_route(&route))
+    int appended = !duplicate && append_route_locked(&route) != NULL;
+    dd_rig_unlock();
+    if (!appended)
       return 0;
   }
-  return !ferror(file) && route_count > 0;
+  dd_rig_lock();
+  size_t count = route_count;
+  dd_rig_unlock();
+  return !ferror(file) && count > 0;
 }
 
 #endif
