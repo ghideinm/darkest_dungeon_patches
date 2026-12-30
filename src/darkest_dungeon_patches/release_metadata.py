@@ -71,7 +71,7 @@ def verify(
         )
 
     update_details = (project.findtext("UpdateDetails") or "").strip()
-    if not update_details.startswith(f"v{version}"):
+    if not re.match(rf"^v{re.escape(version)}(?:[^0-9]|$)", update_details):
         issues.append(f"workshop/project.xml UpdateDetails should start with 'v{version}'")
 
     description = project.findtext("ItemDescription") or ""

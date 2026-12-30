@@ -9,6 +9,11 @@ from pathlib import Path
 
 from .paths import LINUX_NATIVE, WINDOWS_NATIVE
 
+DD_CODE = 1
+DD_PATTERN_LIMIT = 128
+DD_PATTERN_MIN_FIXED = 12
+_HEX_DIGITS = frozenset("0123456789abcdef")
+
 
 @dataclass(frozen=True)
 class ImageRange:
@@ -105,8 +110,31 @@ def read_image(path: Path, platform: str) -> list[ImageRange]:
     return ranges
 
 
+def _compile_pattern(pattern: str) -> re.Pattern[bytes] | None:
+    if not pattern:
+        return None
+    tokens = pattern.split(" ")
+    if len(tokens) > DD_PATTERN_LIMIT:
+        return None
+    parts: list[bytes] = []
+    fixed = 0
+    for token in tokens:
+        if token == "??":
+            parts.append(b".")
+        elif len(token) == 2 and token[0] in _HEX_DIGITS and token[1] in _HEX_DIGITS:
+            parts.append(re.escape(bytes.fromhex(token)))
+            fixed += 1
+        else:
+            return None
+    if fixed < DD_PATTERN_MIN_FIXED:
+        return None
+    return re.compile(b"".join(parts), re.S)
+
+
 def bytes_at(ranges: list[ImageRange], address: int, length: int) -> bytes | None:
     for region in ranges:
+        if not region.flags & DD_CODE:
+            continue
         offset = address - region.address
         if offset >= 0 and offset + length <= len(region.data):
             return region.data[offset : offset + length]
@@ -118,13 +146,10 @@ def resolve(ranges: list[ImageRange], profile: list[Signature], groups: int = 7)
     for feature in profile:
         if not feature.group & groups:
             continue
-        tokens = feature.pattern.split()
-        expression = re.compile(
-            b"".join(
-                b"." if token == "??" else re.escape(bytes.fromhex(token)) for token in tokens
-            ),
-            re.S,
-        )
+        expression = _compile_pattern(feature.pattern)
+        if expression is None:
+            issues.append(f"{feature.symbol}: invalid signature pattern")
+            continue
         hits = []
         for region in ranges:
             if not region.flags & 1:

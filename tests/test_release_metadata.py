@@ -76,6 +76,29 @@ class ReleaseMetadataTest(unittest.TestCase):
             self.assertTrue(any("ItemDescription" in issue for issue in bad["issues"]))
             self.assertTrue(any("CHANGELOG.md" in issue for issue in bad["issues"]))
 
+    def test_rejects_version_prefix_collision_in_update_details(self):
+        with tempfile.TemporaryDirectory(prefix="dd-meta-prefix-") as directory:
+            root = self.make_repo(Path(directory), "1.2.4")
+            xml_path = root / "workshop/project.xml"
+            original = xml_path.read_text(encoding="utf-8")
+
+            for bad_details in ("v1.2.40：测试说明", "v1.2.40"):
+                with self.subTest(update_details=bad_details):
+                    xml_path.write_text(
+                        original.replace("v1.2.4：测试说明", bad_details),
+                        encoding="utf-8",
+                    )
+                    bad = release_metadata.verify(root, tag="v1.2.4", require_changelog=True)
+                    self.assertFalse(bad["valid"])
+                    self.assertTrue(any("UpdateDetails" in issue for issue in bad["issues"]))
+
+            xml_path.write_text(
+                original.replace("v1.2.4：测试说明", "v1.2.4"),
+                encoding="utf-8",
+            )
+            exact = release_metadata.verify(root, tag="v1.2.4", require_changelog=True)
+            self.assertTrue(exact["valid"], exact["issues"])
+
 
 class ReleaseBundleLayoutTest(unittest.TestCase):
     def test_bundle_includes_license_checksums_and_isolated_winmm_zip(self):

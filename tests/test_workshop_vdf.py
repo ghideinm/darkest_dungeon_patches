@@ -81,11 +81,15 @@ class WorkshopVdfTest(unittest.TestCase):
                     project_xml=write_xml(),
                 )
 
-            with self.assertRaisesRegex(ValueError, "PublishedFileId"):
-                workshop_vdf.render_from_project_xml(
-                    content_folder=content,
-                    project_xml=write_xml(published_id="abc"),
-                )
+            for bad_id in ("abc", "１２３４５", "\u0661\u0662\u0663", "12³"):
+                with (
+                    self.subTest(published_id=bad_id),
+                    self.assertRaisesRegex(ValueError, "PublishedFileId"),
+                ):
+                    workshop_vdf.render_from_project_xml(
+                        content_folder=content,
+                        project_xml=write_xml(published_id=bad_id),
+                    )
 
             with self.assertRaisesRegex(ValueError, "Visibility"):
                 workshop_vdf.render_from_project_xml(
