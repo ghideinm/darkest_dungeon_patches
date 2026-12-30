@@ -38,7 +38,7 @@ def render_from_project_xml(
     root = ET.parse(xml_path).getroot()
 
     published_id = (root.findtext("PublishedFileId") or "").strip()
-    if not published_id or not published_id.isdigit():
+    if not published_id or not (published_id.isascii() and published_id.isdigit()):
         raise ValueError(
             f"workshop/project.xml PublishedFileId must be ASCII digits, got: {published_id!r}"
         )

@@ -10,6 +10,7 @@ from pathlib import Path
 from darkest_dungeon_patches.address_scan import (
     ImageRange,
     Signature,
+    bytes_at,
     check_instructions,
     resolve,
     signatures,
@@ -171,9 +172,33 @@ int scan(const DdRange *ranges, size_t count, const DdSignature *feature,
         ranges = [ImageRange(0x4000, marker + struct.pack("<i", 0x100000), 20, 5)]
         self.assertEqual(self.native(ranges, feature), (-1, 0xFEED))
         self.assertTrue(resolve(ranges, [feature])[1])
-        for pattern in ("?? ??", "00 zz", "00 "):
-            malformed = Signature("BAD", pattern, 1, 0, 0, 0, 1)
-            self.assertEqual(self.native(ranges, malformed), (-1, 0xFEED))
+        for pattern in (
+            "",
+            "?? ??",
+            "00 zz",
+            "00 ",
+            " ".join(f"{b:02x}" for b in range(11)),
+            " ".join([*[f"{b:02x}" for b in range(11)], "??", "??"]),
+            " ".join(["90"] * 129),
+            " ".join(f"{b:02X}" for b in range(12)),
+            " ".join([*[f"{b:02x}" for b in range(11)], "0B"]),
+            " " + " ".join(f"{b:02x}" for b in range(12)),
+            " ".join(f"{b:02x}" for b in range(12)).replace("00 01", "00  01"),
+            " ".join(f"{b:02x}" for b in range(12)).replace("00 01", "00\t01"),
+            " ".join([*[f"{b:02x}" for b in range(11)], "0b0c"]),
+        ):
+            with self.subTest(pattern=pattern[:32]):
+                malformed = Signature("BAD", pattern, 1, 0, 0, 0, 1)
+                self.assertEqual(self.native(ranges, malformed), (-1, 0xFEED))
+                resolved, issues = resolve(ranges, [malformed])
+                self.assertEqual(resolved, {})
+                self.assertTrue(issues)
+
+        max_len_raw = bytes([0x90] * 128)
+        max_len_feature = Signature("MAX128", " ".join(["90"] * 128), 1, 0, 0, 0, 1)
+        max_ranges = [ImageRange(0x4000, max_len_raw, len(max_len_raw), 5)]
+        self.assertEqual(self.native(max_ranges, max_len_feature), (1, 0x4000))
+        self.assertEqual(resolve(max_ranges, [max_len_feature]), ({"MAX128": 0x4000}, []))
 
     def test_native_pointer_field_follows_accessor_and_checks_bounds(self):
         marker = bytes(range(0x81, 0x91))
@@ -187,6 +212,18 @@ int scan(const DdRange *ranges, size_t count, const DdSignature *feature,
             self.assertEqual(resolve(ranges, [feature]), ({"ACTOR_SPRITE_FIELD": offset}, []))
             broken = [ranges[0], ImageRange(0x4100, b"\x90" + setter[1:], 8, 5)]
             self.assertEqual(self.native(broken, feature), (-1, 0xFEED))
+            self.assertEqual(resolve(broken, [feature])[0], {})
+            self.assertTrue(resolve(broken, [feature])[1])
+            non_exec = [ranges[0], ImageRange(0x4100, setter, 8, 6)]
+            self.assertEqual(self.native(non_exec, feature), (-1, 0xFEED))
+            self.assertEqual(resolve(non_exec, [feature])[0], {})
+            self.assertTrue(resolve(non_exec, [feature])[1])
+            self.assertIsNone(bytes_at(non_exec, 0x4100, 8))
+            self.assertEqual(bytes_at(ranges, 0x4100, 8), setter)
+            self.assertEqual(
+                check_instructions(non_exec, {"SETTER": 0x4100}, [("SETTER", setter, 0)]),
+                ["SETTER: unexpected instruction"],
+            )
         direct = Signature(
             "FIELD", " ".join([*[f"{b:02x}" for b in marker], *["??"] * 4]), 4, 16, 4, 0, 8
         )
