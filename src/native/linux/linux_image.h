@@ -7,6 +7,7 @@ typedef struct {
   uintptr_t base;
   DdRange ranges[DD_IMAGE_RANGES];
   size_t count;
+  int overflow;
 } DdLinuxImage;
 static inline int dd_linux_image_callback(struct dl_phdr_info *info,
                                           size_t size, void *opaque) {
@@ -19,8 +20,10 @@ static inline int dd_linux_image_callback(struct dl_phdr_info *info,
     const ElfW(Phdr) *p = info->dlpi_phdr + i;
     if (p->p_type != PT_LOAD)
       continue;
-    if (image->count == DD_IMAGE_RANGES)
+    if (image->count == DD_IMAGE_RANGES) {
+      image->overflow = 1;
       return 1;
+    }
     image->ranges[image->count++] =
         (DdRange){(const void *)(image->base + p->p_vaddr), p->p_filesz,
                   p->p_vaddr, p->p_memsz,
@@ -31,6 +34,8 @@ static inline int dd_linux_image_callback(struct dl_phdr_info *info,
   return 1;
 }
 static inline int dd_linux_image(DdLinuxImage *image) {
-  return dl_iterate_phdr(dd_linux_image_callback, image) && image->count;
+  *image = (DdLinuxImage){0};
+  return dl_iterate_phdr(dd_linux_image_callback, image) && image->count &&
+         !image->overflow;
 }
 #endif
